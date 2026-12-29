@@ -1,0 +1,19 @@
+// The stain under a rotting body, wet, drying and dry: node fluid.js outdir preview.png
+const fs=require('fs'),z=require('zlib');const N=512,out=process.argv[2],prev=process.argv[3];let sd=23;const rnd=()=>{sd=(sd*1103515245+12345)&0x7fffffff;return sd/0x7fffffff};
+const mod=(a,n)=>((a%n)+n)%n,mix=(a,b,t)=>a+(b-a)*t,cl=x=>Math.min(1,Math.max(0,x)),ss=(a,b,x)=>{x=cl((x-a)/(b-a));return x*x*(3-2*x)},m3=(a,b,t)=>a.map((v,i)=>mix(v,b[i],t));
+function noise(c){const g=Float32Array.from({length:c*c},rnd);return(x,y)=>{x*=c/N;y*=c/N;const i=Math.floor(x),j=Math.floor(y);let u=x-i,v=y-j;u=u*u*(3-2*u);v=v*v*(3-2*v);const G=(a,b)=>g[mod(b,c)*c+mod(a,c)];return mix(mix(G(i,j),G(i+1,j),u),mix(G(i,j+1),G(i+1,j+1),u),v)}}
+function fbm(c,o){const L=[];for(let i=0;i<o;i++)L.push(noise(c<<i));return(x,y)=>{let s=0,a=.5,t=0;for(const f of L){s+=a*f(x,y);t+=a;a*=.55}return s/t}}
+const turned=(f,c,s)=>(x,y)=>f(x*c+y*s,y*c-x*s),edge=turned(fbm(5,6),.8,.6),blot=turned(fbm(7,5),.6,-.8),fine=fbm(48,3);const LOOKS=[0,.5,1].map(()=>new Float32Array(N*N*4)),C=LOOKS[0],D=new Float32Array(N*N*4),H=new Float32Array(N*N);
+for(let y=0;y<N;y++)for(let x=0;x<N;x++){const dx=(x-N/2)/(N/2),dy=(y-N/2)/(N/2),r=Math.hypot(dx,dy)+(edge(x,y)-.5)*.75,b=blot(x,y),f=fine(x,y),i=y*N+x;
+const n=(f-.5)*.10,pool=1-ss(.44,.60,r+n),halo=1-ss(.56,.90,r+n),lim=1-ss(.84,.98,Math.max(Math.abs(dx),Math.abs(dy))),ring=ss(.40,.50,r+n)-ss(.52,.62,r+n);
+LOOKS.forEach((L,k)=>{const dry=k/2,mm=(a,b)=>m3(a,b,dry);
+let c=m3(mm([.105,.088,.055],[.085,.074,.056]),mm([.098,.062,.042],[.092,.074,.054]),pool);c=m3(c,mm([.042,.024,.020],[.062,.048,.037]),pool*ss(.38,.64,b));c=m3(c,mm([.075,.050,.030],[.066,.050,.037]),ring*mix(.5,.6,dry));c=c.map(v=>v*(.75+.5*f));
+const soil=mix(1,.62+.38*ss(.30,.62,f*.35+b*.65),dry);  // as it dries, the ground shows through again
+L.set([...c,cl(Math.max(halo*(mix(.34,.26,dry)+.3*(f-.5)),pool*(.78+.14*b)*soil))*lim],i*4)});H[i]=pool*.6+b*.12*pool+f*.05*(1-pool)}
+for(let y=0;y<N;y++)for(let x=0;x<N;x++){const h=(a,b)=>H[mod(b,N)*N+mod(a,N)],nx=(h(x-1,y)-h(x+1,y))*3,ny=(h(x,y-1)-h(x,y+1))*3,l=Math.hypot(nx,ny,1),i=(y*N+x)*4;D.set([nx/l*.5+.5,ny/l*.5+.5,1/l*.5+.5,.12+.6*Math.min(1,C[i+3]*1.1)*(H[y*N+x]>.3?1:.3)],i)}
+function dds(im,f){const mips=[];let n=N,c=im;while(1){const b=Buffer.alloc(n*n*4);for(let i=0;i<n*n;i++){b[i*4]=c[i*4+2]*255;b[i*4+1]=c[i*4+1]*255;b[i*4+2]=c[i*4]*255;b[i*4+3]=c[i*4+3]*255}mips.push(b);if(n===1)break;const h=n>>1,d=new Float32Array(h*h*4);for(let y=0;y<h;y++)for(let x=0;x<h;x++)for(let k=0;k<4;k++)d[(y*h+x)*4+k]=(c[(2*y*n+2*x)*4+k]+c[(2*y*n+2*x+1)*4+k]+c[((2*y+1)*n+2*x)*4+k]+c[((2*y+1)*n+2*x+1)*4+k])/4;c=d;n=h}
+const B=Buffer.alloc(128);B.write('DDS ',0);[124,0x2100f,N,N,N*4,0,mips.length].forEach((v,i)=>B.writeUInt32LE(v,4+i*4));[[32,76],[0x41,80],[32,88],[0xff0000,92],[0xff00,96],[0xff,100],[0xff000000,104],[0x401008,108]].forEach(([v,o])=>B.writeUInt32LE(v,o));fs.writeFileSync(f,Buffer.concat([B,...mips]))}
+fs.mkdirSync(out,{recursive:true});['LVX_Fluid','LVX_FluidDrying','LVX_FluidDry'].forEach((n,k)=>dds(LOOKS[k],out+'/'+n+'.dds'));dds(D,out+'/LVX_Fluid_n.dds');
+const raw=Buffer.alloc((N*9+1)*N);for(let y=0;y<N;y++)for(let s=0;s<3;s++)for(let x=0;x<N;x++){const i=(y*N+x)*4,g=.36+.12*(fine(x*2,y*2)-.5),C=LOOKS[s];for(let k=0;k<3;k++)raw[y*(N*9+1)+1+(s*N+x)*3+k]=255*mix(g,C[i+k],C[i+3])}
+const T=[...Array(256)].map((_,n)=>{for(let k=0;k<8;k++)n=n&1?0xedb88320^n>>>1:n>>>1;return n>>>0}),crc=b=>{let c=~0;for(const x of b)c=T[(c^x)&255]^c>>>8;return ~c>>>0},ch=(t,d)=>{const b=Buffer.alloc(12+d.length);b.writeUInt32BE(d.length,0);b.write(t,4);d.copy(b,8);b.writeUInt32BE(crc(b.subarray(4,8+d.length)),8+d.length);return b};
+const ih=Buffer.alloc(13);ih.writeUInt32BE(N*3,0);ih.writeUInt32BE(N,4);ih[8]=8;ih[9]=2;fs.writeFileSync(prev,Buffer.concat([Buffer.from('89504e470d0a1a0a','hex'),ch('IHDR',ih),ch('IDAT',z.deflateSync(raw)),ch('IEND',Buffer.alloc(0))]));

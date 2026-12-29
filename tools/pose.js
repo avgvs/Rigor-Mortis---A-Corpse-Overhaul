@@ -1,0 +1,7 @@
+// Puts the limb bones of our bodies in the resting pose of the game's own body meshes, which severed limbs are made from.
+// Worn bodies follow the person's bones, so this only counts where a body is used on its own: node pose.js <dir with vanilla bodies> file.nif...
+const fs=require('fs'),nif=require('./nif.js');const [,,DIR,...F]=process.argv;const tp=a=>[a[0],a[3],a[6],a[1],a[4],a[7],a[2],a[5],a[8]],mv=(a,v)=>[0,1,2].map(i=>a[i*3]*v[0]+a[i*3+1]*v[1]+a[i*3+2]*v[2]);
+const SHIFT=[0,-1.5475,120.3436]; // the body meshes hang below their origin, the limbs stand on it
+const want={};for(const p of['malebody_1','malehands_1','malefeet_1']){const n=nif(DIR+'/meshes_actors_character_character_assets_'+p+'.nif');for(const s of n.B)if(s.sh!==undefined&&s.skin>=0){const k=n.B[s.skin],d=n.B[k.data];k.bones.forEach((i,j)=>{const q=d.b[j],r=tp(q.r);want[n.B[i].n]??={r,t:mv(r,q.t).map((v,x)=>-v/q.s+SHIFT[x]),s:1/q.s}})}}
+const limb=/^NPC [LR] (Forearm|Hand|Finger|Calf|Foot|Toe)/;
+for(const f of F){const n=nif(f),b=n.b;let c=0;const miss=[];for(const x of n.B)if(/Node$/.test(x.t)&&limb.test(x.n)){const w=want[x.n];if(!w){miss.push(x.n);continue}const o=x.o+4+4+4*b.readUInt32LE(x.o+4)+4+4;if(Math.abs(b.readFloatLE(o)-x.tr[0])>1e-6)throw Error('offset');[...w.t,...w.r,w.s].forEach((v,i)=>b.writeFloatLE(v,o+4*i));c++}fs.writeFileSync(f,b);console.log(f.split('/').pop(),c,'bones posed, unknown:',miss.join()||'none')}

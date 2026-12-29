@@ -1,0 +1,37 @@
+// The ribcage of the game's skeleton is wider than a person's chest and comes out through armour. This tapers it, by height, to
+// fit inside the slimmest bodies and clothes: node ribs.js skeleton.nif in.nif out.nif body.nif...
+const fs=require('fs'),nif=require('./nif.js');const [,,SK,IN,OUT,...WORN]=process.argv;const MARGIN=.93,SOFT=3;
+const mul=(a,b)=>{const r=Array(9);for(let i=0;i<3;i++)for(let j=0;j<3;j++)r[i*3+j]=a[i*3]*b[j]+a[i*3+1]*b[3+j]+a[i*3+2]*b[6+j];return r},mv=(a,v)=>[0,1,2].map(i=>a[i*3]*v[0]+a[i*3+1]*v[1]+a[i*3+2]*v[2]);
+const comb=(p,c)=>({r:mul(p.r,c.r),t:mv(p.r,c.t).map((v,i)=>v*p.s+p.t[i]),s:p.s*c.s}),ap=(m,v)=>mv(m.r,v).map((x,i)=>x*m.s+m.t[i]);
+const inv3=m=>{const [a,b,c,d,e,f,g,h,i]=m,D=a*(e*i-f*h)-b*(d*i-f*g)+c*(d*h-e*g);return[e*i-f*h,c*h-b*i,b*f-c*e,f*g-d*i,a*i-c*g,c*d-a*f,d*h-e*g,b*g-a*h,a*e-b*d].map(x=>x/D)};
+const half=u=>{const e=u>>10&31,m=u&1023;return e?2**(e-15)*(1+m/1024):m*2**-24};
+const sk=nif(SK),W={};(function go(i,p){const x=sk.B[i];if(!x||!x.tr)return;const w=comb(p,{r:x.r,t:x.tr,s:x.sc});W[x.n]=w;for(const c of x.ch||[])go(c,w)})(0,{r:[1,0,0,0,1,0,0,0,1],t:[0,0,0],s:1});
+// every point of every shape, placed on the standing skeleton, with what is needed to write it back
+const load=f=>{const n=nif(f),b=n.b,out=[],live=new Set;n.B.forEach(x=>x.ch&&x.ch.forEach(i=>live.add(i)));n.B.forEach((s,si)=>{if(s.sh===undefined||!(s.skin>=0)||!live.has(si))return;const k=n.B[s.skin],d=n.B[k.data],q=n.B[k.part];if(!q)return;const np=b.readUInt32LE(q.o),ds=b.readUInt32LE(q.o+4),vs=b.readUInt32LE(q.o+8),vd=b.readBigUInt64LE(q.o+12);if(!ds||!(Number(vd>>44n)&1))return;const so=Number(vd>>28n&15n)*4,names=k.bones.map(i=>n.B[i].n),V=[],T=[];
+for(let i=0;i<ds/vs;i++){const p=q.o+20+i*vs,v=[0,4,8].map(x=>b.readFloatLE(p+x)),M=Array(9).fill(0),t=[0,0,0];let sum=0,arm=0,top='',tw=0;for(let j=0;j<4;j++){const w=half(b.readUInt16LE(p+so+2*j)),J=b[p+so+8+j],N=names[J];if(!w||!W[N])continue;const B=comb(W[N],{r:d.b[J].r,t:d.b[J].t,s:d.b[J].s});B.r.forEach((y,z)=>M[z]+=y*B.s*w);B.t.forEach((y,z)=>t[z]+=y*w);sum+=w;if(/UpperArm|Forearm|Hand|Finger|Thigh|Calf|Foot|Head/i.test(N))arm+=w;if(w>tw){tw=w;top=N}}
+V.push({p,v,M,t,sum,arm,top,w:sum?mv(M,v).map((y,z)=>(y+t[z])/sum):null})}
+let o=q.o+20+ds;for(let i=0;i<np;i++){const nv=b.readUInt16LE(o),nt=b.readUInt16LE(o+2),nb=b.readUInt16LE(o+4),ns=b.readUInt16LE(o+6),nw=b.readUInt16LE(o+8);o+=10+2*nb;if(b[o++])o+=2*nv;if(b[o++])o+=4*nv*nw;o+=2*ns;if(b[o++])o+=6*nt;if(b[o++])o+=nv*nw;o+=10;for(let t=0;t<nt;t++,o+=6)T.push([0,2,4].map(z=>b.readUInt16LE(o+z)))}
+out.push({name:s.n,V,T})});return{n,b,shapes:out}};
+const NA=32,Z0=76,Z1=124;const worn=WORN.map(f=>({f:f.split(/[\\/]/).pop(),t:load(f).shapes.flatMap(s=>s.T.filter(T=>T.every(i=>s.V[i].w)&&!T.some(i=>s.V[i].arm>.35&&!(s.V[i].w[2]>103&&Math.abs(s.V[i].w[0])<17))).map(T=>T.map(i=>s.V[i].w)))}));
+// the middle of the body at each height
+const MID=[];for(let z=Z0;z<=Z1;z++){const Y=[];for(const w of worn)for(const t of w.t)for(const p of t)if(Math.abs(p[2]-z)<1.5&&Math.abs(p[0])<3)Y.push(p[1]);MID[z]=Y.length>8?(Math.min(...Y)+Math.max(...Y))/2:null}
+for(let z=Z0+1;z<=Z1;z++)MID[z]??=MID[z-1];for(let z=Z1-1;z>=Z0;z--)MID[z]??=MID[z+1];const cy=z=>{const a=Math.max(Z0,Math.min(Z1-1,Math.floor(z))),k=Math.max(0,Math.min(1,z-a));return MID[a]*(1-k)+MID[a+1]*k};
+// how far out the outermost cloth is, at a height and in a direction; 0 where it is open
+const reach=(tris,z,a)=>{const c=cy(z),dx=Math.cos(a),dy=Math.sin(a);let best=0;for(const t of tris){if(Math.min(t[0][2],t[1][2],t[2][2])>z||Math.max(t[0][2],t[1][2],t[2][2])<z)continue;const X=[];for(let i=0;i<3;i++){const u=t[i],v=t[(i+1)%3];if((u[2]-z)*(v[2]-z)<0){const k=(z-u[2])/(v[2]-u[2]);X.push([u[0]+(v[0]-u[0])*k,u[1]+(v[1]-u[1])*k-c])}}if(X.length!==2)continue;const[[x1,y1],[x2,y2]]=X,ex=x2-x1,ey=y2-y1,D=ex*dy-ey*dx;if(Math.abs(D)<1e-9)continue;const h=(ex*y1-ey*x1)/D,m=(dx*y1-dy*x1)/D;if(h>0&&m>=-1e-6&&m<=1.000001)best=Math.max(best,h)}return best};
+const REACH=worn.map(w=>{const G=[];for(let z=Z0;z<=Z1;z++){G[z]=[];for(let a=0;a<NA;a++)G[z][a]=reach(w.t,z+.013,a*2*Math.PI/NA+.0007)}return{f:w.f,G}});
+// the first is the bare body: where clothes lie well inside it they are open there (armpits, collar), and nothing can come through
+REACH.slice(1).forEach(g=>{for(let z=Z0;z<=Z1;z++)for(let a=0;a<NA;a++)if(g.G[z][a]<REACH[0].G[z][a]*.85||!REACH[0].G[z][a])g.G[z][a]=0});
+// shoulder blades and collarbones keep their width at the joint, or they would let go of the arms
+const CHEST=/Torso|Clavicle|Shoulder/i,src=load(IN);const pts=src.shapes.filter(s=>CHEST.test(s.name)).flatMap(s=>s.V.map(v=>(v.blade=!/Torso/.test(s.name),v))).filter(v=>v.w&&v.w[2]>Z0&&v.w[2]<Z1&&!/Neck|Head/.test(v.top));
+const look=(v,G)=>{const c=cy(v[2]),r=Math.hypot(v[0],v[1]-c),a=((Math.atan2(v[1]-c,v[0])/(2*Math.PI)*NA)%NA+NA)%NA,z=Math.round(v[2]);const i=Math.round(a)%NA;return[r,G[z]?.[i]||0]};
+// the narrowest fit at each height, for the sides and for front and back, then made smooth so no rib gets a step
+const KEYS=['x','y','blade'],fit={};for(const k of KEYS){fit[k]=[];for(let z=Z0;z<=Z1;z++)fit[k][z]=1}
+const pass=()=>{let most=1;const copy=()=>Object.fromEntries(KEYS.map(k=>[k,[...fit[k]]])),was=copy(),goal=copy();const need={x:{},y:{},blade:{}};for(const p of pts){const w=place(p.w,p.blade);for(const g of REACH){const[r,R]=look(w,g.G);if(!R||r<4)continue;const q=r/(R*MARGIN);if(q<=1)continue;const z=Math.round(p.w[2]),c=Math.abs(w[0])/r;if(p.blade){if(c<.8&&fit.blade[z]>.75){most=Math.max(most,q);need.blade[z]=Math.max(need.blade[z]||1,q)}continue}most=Math.max(most,q);const s=c>.55?'x':'y';need[s][z]=Math.max(need[s][z]||1,q);if(c>.4&&c<.75)need[s==='x'?'y':'x'][z]=Math.max(need[s==='x'?'y':'x'][z]||1,Math.sqrt(q))}}
+for(const s of KEYS)for(const z in need[s])for(let k=Z0;k<=Z1;k++){const d=Math.abs(k-z),f=d>=SOFT*2?0:.5+.5*Math.cos(Math.PI*d/(SOFT*2));goal[s][k]=Math.min(goal[s][k],1-(1-was[s][z]/Math.min(need[s][z],1.1))*f)}Object.assign(fit,goal);return most};
+const at=(l,z)=>{const a=Math.max(Z0,Math.min(Z1-1,Math.floor(z))),k=Math.max(0,Math.min(1,z-a));return l[a]*(1-k)+l[a+1]*k};
+const place=(v,blade)=>{const c=cy(v[2]);return[v[0]*(blade?1-(1-at(fit.x,v[2]))*Math.max(0,Math.min(1,(110-v[2])/8)):at(fit.x,v[2])),c+(v[1]-c)*at(blade?fit.blade:fit.y,v[2]),v[2]]};
+const out=blade=>REACH.map(g=>{let n=0,o=0,m=0;for(const p of pts){if(p.blade!==blade)continue;const[r,R]=look(place(p.w,blade),g.G);if(!R||r<4)continue;n++;if(r>R)o++;m=Math.max(m,r/R)}return g.f.replace(/meshes_|actors_character_character_assets_|\.nif/g,'')+' '+(100*o/n).toFixed(1)+'% most '+m.toFixed(2)});
+console.log('before:',out(false).join(' | '),'\n   shoulders:',out(true).join(' | '));let round=0;while(pass()>1.002&&round<60)round++;console.log('rounds',round);console.log('after: ',out(false).join(' | '),'\n   shoulders:',out(true).join(' | '));
+console.log('narrowed to',[80,84,88,92,96,100,104,108,112,116].map(z=>z+': '+fit.x[z].toFixed(2)+'/'+fit.y[z].toFixed(2)+'/'+fit.blade[z].toFixed(2)).join('  '));
+let moved=0;for(const s of src.shapes)if(CHEST.test(s.name))for(const p of s.V){if(!p.w)continue;const w=place(p.w,p.blade);const r=mv(inv3(p.M),w.map((y,z)=>y*p.sum-p.t[z]));if(r.some(x=>!isFinite(x)))throw Error('nan');if(Math.hypot(...r.map((x,z)=>x-p.v[z]))>1e-3)moved++;r.forEach((x,z)=>src.b.writeFloatLE(x,p.p+4*z))}
+fs.writeFileSync(OUT,src.b);console.log('points moved',moved);
