@@ -1,4 +1,4 @@
-// Rigor Mortis - A Corpse Overhaul (first called Stages of Death). 1.2.0: bodies stiffen with time, freeze on snow and thaw somewhere warm.
+// Rigor Mortis - A Corpse Overhaul (first called Stages of Death). 1.5.0: bodies stiffen with time, freeze on snow and thaw somewhere warm.
 // A ragdoll's joints have a friction limit: the torque below which they do not turn. Raising it makes a body stiff in the
 // pose it lies in, and a hard enough pull still bends it. In rigor mortis, a joint bent far enough gets its own friction
 // back and stays loose. The game makes the joints anew each time a body loads, so only the state of each body is saved.
@@ -18,6 +18,7 @@
 #include <functional>
 #include <future>
 #include <map>
+#include <set>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -34,7 +35,7 @@
 #include "Wounds.h"
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 1, 2, 0, 0 },
+	.Version = REL::Version{ 1, 5, 0, 0 },
 	.Name = "RigorMortis",
 	.Author = "A.V.G.V.S",
 	.RuntimeCompatibility = SKSE::VersionIndependence::AddressLibrary);
@@ -65,7 +66,7 @@ namespace
 		float swell = 1.0f;
 		float rotTiles = 2.0f;
 		float pale = 0.35f;
-		bool  skeletonHair = false;
+		bool  skeletonHair = true;
 		bool  fluids = true;
 		float fluidStart = 24.0f;
 		bool  wounds = true;
@@ -1118,6 +1119,10 @@ namespace
 				const auto skin = a_geometry->GetGeometryRuntimeData().skinInstance.get();
 				const auto now = skin ? skin->skinPartition.get() : nullptr;
 				const auto ours = now ? AsOurs(now) : nullptr;
+				if (now && !ours && reinterpret_cast<const Ours*>(now)->table == Table()) {
+					KeepFor(now, a_geometry);
+					return RE::BSVisit::BSVisitControl::kContinue;  // a copy by another mod, already changed
+				}
 				if (ours && ours->flesh) {
 					Tell(a_geometry);
 				}
@@ -1128,8 +1133,12 @@ namespace
 			});
 			for (const auto geometry : skins) {
 				const auto                               skin = geometry->GetGeometryRuntimeData().skinInstance.get();
-				const auto                               ours = AsOurs(skin->skinPartition.get());
-				const RE::NiPointer<RE::NiSkinPartition> whole(ours ? ours->whole : skin->skinPartition.get());
+				const RE::NiPointer<RE::NiSkinPartition> now(skin ? skin->skinPartition.get() : nullptr);
+				const auto                               ours = now ? AsOurs(now.get()) : nullptr;
+				const RE::NiPointer<RE::NiSkinPartition> whole(ours ? ours->whole : now.get());
+				if (!whole) {
+					continue;
+				}
 				if (a_step == 0 || (!IsSwell(a_step) && !a_isSkin(geometry))) {
 					skin->skinPartition = whole;
 					Fill(geometry, nullptr);
@@ -1241,10 +1250,37 @@ namespace
 			return table;
 		}
 
+		// Another mod may copy one of ours as if it were the game's. Such a copy has our table, but nothing of what we keep behind it
+		static bool IsMade(const Ours* a_ours)
+		{
+			const std::scoped_lock guard{ graveLock };
+			return made.contains(a_ours);
+		}
+
+		// A copy still uses the points and triangles of the one it was made from, without counting as a user of it. So that one
+		// is never let go of again
+		static void KeepFor(const RE::NiSkinPartition* a_copy, const RE::BSGeometry* a_geometry)
+		{
+			const auto             partitions = reinterpret_cast<const Ours*>(a_copy)->partitions;
+			const std::scoped_lock guard{ graveLock };
+			const auto             known = std::ranges::find_if(made, [&](const Ours* a_ours) { return a_ours->partitions == partitions; });
+			const auto             dead = std::ranges::find_if(grave, [&](const auto& a_pair) { return a_pair.first->partitions == partitions; });
+			const auto             from = known != made.end() ? const_cast<Ours*>(*known) : dead != grave.end() ? dead->first : nullptr;
+			if (!from || !kept.insert(from).second) {
+				return;
+			}
+			if (dead != grave.end()) {
+				grave.erase(dead);
+			} else {
+				reinterpret_cast<RE::NiSkinPartition*>(from)->IncRefCount();
+			}
+			SKSE::log::warn("Another mod copied our mesh of {}. The original is kept for it", a_geometry->name.c_str() ? a_geometry->name.c_str() : "");
+		}
+
 		static Ours* AsOurs(RE::NiSkinPartition* a_partition)
 		{
 			const auto ours = reinterpret_cast<Ours*>(a_partition);
-			return ours->table == Table() ? ours : nullptr;
+			return ours->table == Table() && IsMade(ours) ? ours : nullptr;
 		}
 
 		static void* Destroy(Ours* a_ours, std::uint32_t)
@@ -1257,7 +1293,9 @@ namespace
 		static void Delete(Ours* a_ours)
 		{
 			const std::scoped_lock guard{ graveLock };
-			grave.emplace_back(a_ours, std::chrono::steady_clock::now());
+			if (made.erase(a_ours)) {  // a copy is left alone: what it points to isn't its own
+				grave.emplace_back(a_ours, std::chrono::steady_clock::now());
+			}
 		}
 
 		static void Free(Ours* a_ours)
@@ -1268,6 +1306,10 @@ namespace
 						reinterpret_cast<REX::W32::ID3D11Buffer*>(buffer)->Release();
 					}
 				}
+			}
+			{
+				const std::scoped_lock guard{ graveLock };
+				made.erase(a_ours);
 			}
 			a_ours->whole->DecRefCount();
 			delete a_ours;
@@ -1424,6 +1466,10 @@ namespace
 			if (!good) {
 				Free(ours);
 				return nullptr;
+			}
+			{
+				const std::scoped_lock guard{ graveLock };
+				made.insert(ours);
 			}
 			return reinterpret_cast<RE::NiSkinPartition*>(ours);
 		}
@@ -1631,7 +1677,7 @@ namespace
 
 		const Cut* Get(const RE::NiPointer<RE::NiSkinPartition>& a_whole, int a_step, const char* a_name, RE::NiSkinInstance* a_skin)
 		{
-			if (!IsSwell(a_step) && !Ready()) {
+			if (!a_whole || (!IsSwell(a_step) && !Ready())) {
 				return nullptr;
 			}
 			auto& cut = cuts[{ a_whole.get(), a_step }];
@@ -1717,6 +1763,8 @@ namespace
 		std::map<std::pair<RE::NiSkinPartition*, int>, Cut>                                    cuts;
 		std::chrono::steady_clock::time_point                                                  swept;
 		static inline std::mutex                                                               graveLock;
+		static inline auto& made = *new std::set<const Ours*>;  // all of ours that are in use
+		static inline auto& kept = *new std::set<const Ours*>;  // those that another mod copied
 		static inline auto& grave = *new std::vector<std::pair<Ours*, std::chrono::steady_clock::time_point>>;
 	};
 	auto& carver = *new Flesh;  // never deleted, as the game is gone before we are
@@ -1759,7 +1807,7 @@ namespace
 			}
 		}
 
-		// Puts another picture of the same size and kind into a texture the game has loaded, before anything is drawn with it
+		// Puts another picture into a texture the game has loaded, before anything is drawn with it. The game may have loaded it smaller
 		static bool Repaint(const RE::NiPointer<RE::NiTexture>& a_texture, const Tone::Bytes& a_file)
 		{
 			const auto in = Tone::Read(a_file);
@@ -1767,6 +1815,7 @@ namespace
 			const auto source = a_texture && *reinterpret_cast<std::uintptr_t*>(a_texture.get()) == REL::Relocation<std::uintptr_t>{ RE::VTABLE_NiSourceTexture[0] }.address() ? static_cast<RE::NiSourceTexture*>(a_texture.get()) : nullptr;
 			const auto data = source ? reinterpret_cast<Data*>(source->rendererTexture) : nullptr;
 			if (!device || !data || !data->texture || !data->resourceView || (in.kind != Tone::Kind::kBC1 && in.kind != Tone::Kind::kBC3)) {
+				SKSE::log::info("Repaint: not possible. Texture {}, ours to read {}, loaded {}", a_texture ? "found" : "missing", source ? "yes" : "no", data ? (data->texture ? (data->resourceView ? "yes" : "no view") : "no picture") : "no");
 				return false;
 			}
 			const auto old = reinterpret_cast<REX::W32::ID3D11Texture2D*>(data->texture);
@@ -1779,9 +1828,19 @@ namespace
 			}
 			REX::W32::D3D11_TEXTURE2D_DESC desc{};
 			old->GetDesc(&desc);
-			if (!same || desc.width != in.width || desc.height != in.height || desc.mipLevels != in.levels || desc.arraySize != 1 || in.Offset(in.levels) > a_file.size()) {
+			if (!same || desc.width != in.width || desc.height != in.height || desc.mipLevels != in.levels) {
+				SKSE::log::info("Repaint: loaded as {}x{}, levels {}, format {}, same {}. The file is {}x{}, levels {}", desc.width, desc.height, desc.mipLevels, static_cast<int>(desc.format), same, in.width, in.height, in.levels);
+			}
+			if (in.Offset(in.levels) > a_file.size()) {
 				return false;
 			}
+			desc = {};
+			desc.width = static_cast<std::uint32_t>(in.width);
+			desc.height = static_cast<std::uint32_t>(in.height);
+			desc.mipLevels = static_cast<std::uint32_t>(in.levels);
+			desc.arraySize = 1;
+			desc.format = in.kind == Tone::Kind::kBC1 ? REX::W32::DXGI_FORMAT_BC1_UNORM : REX::W32::DXGI_FORMAT_BC3_UNORM;
+			desc.sampleDesc.count = 1;
 			desc.usage = REX::W32::D3D11_USAGE_IMMUTABLE;
 			desc.bindFlags = REX::W32::D3D11_BIND_SHADER_RESOURCE;
 			desc.cpuAccessFlags = {};
@@ -2081,6 +2140,8 @@ namespace
 			kMan,
 			kKhajiit,
 			kArgonian,
+			kOrc,
+			kElf,
 			kKinds,
 			kOther = kKinds
 		};
@@ -2099,9 +2160,9 @@ namespace
 			painter.Load(rotten);
 			const auto data = RE::TESDataHandler::GetSingleton();
 			for (std::uint32_t i = 0; i < kKinds; ++i) {
-				// Dried and bones: people at 800 and 801, Khajiit at 804 and 806, Argonians at 805 and 807
-				worn[i][0] = data->LookupForm<RE::TESObjectARMO>(i ? 0x803 + i : 0x800, "Rigor Mortis.esp");
-				worn[i][1] = data->LookupForm<RE::TESObjectARMO>(i ? 0x805 + i : 0x801, "Rigor Mortis.esp");
+				static constexpr RE::FormID ids[kKinds][2]{ { 0x800, 0x801 }, { 0x804, 0x806 }, { 0x805, 0x807 }, { 0x80E, 0x80F }, { 0x812, 0x813 } };  // dried, bones
+				worn[i][0] = data->LookupForm<RE::TESObjectARMO>(ids[i][0], "Rigor Mortis.esp");
+				worn[i][1] = data->LookupForm<RE::TESObjectARMO>(ids[i][1], "Rigor Mortis.esp");
 			}
 			dried = worn[kMan][0];
 			bones = worn[kMan][1];
@@ -2110,9 +2171,19 @@ namespace
 			}
 			khajiit = RE::TESForm::LookupByID<RE::TESRace>(0x13745);
 			argonian = RE::TESForm::LookupByID<RE::TESRace>(0x13740);
+			for (const auto race : data->GetFormArray<RE::TESRace>()) {
+				const auto  id = race ? race->GetFormEditorID() : nullptr;
+				std::string name(id ? id : "");
+				std::ranges::transform(name, name.begin(), [](unsigned char a_char) { return static_cast<char>(std::tolower(a_char)); });
+				if (race && (race->GetFormID() == 0x13747 || name.starts_with("orc") || name.contains("orcrace") || name.contains("orsimer"))) {  // not every sorcerer
+					orcs.push_back(race);
+				} else if (race && std::ranges::any_of(std::array{ "elfrace", "highelf", "woodelf", "darkelf", "snowelf", "altmer", "bosmer", "dunmer" }, [&](const char* a_part) { return name.contains(a_part); })) {
+					elves.push_back(race);
+				}
+			}
 			npc = RE::TESForm::LookupByID<RE::BGSKeyword>(0x13794);
 			beast = RE::TESForm::LookupByID<RE::BGSKeyword>(0xD61D1);
-			SKSE::log::info("People: textures {}, bodies {}, for Khajiit {}, for Argonians {}", pale && rotten && paleColors && rottenColors && leather && leatherColors && bloated && bloatedColors ? "ready" : "missing", dried && bones ? "ready" : "missing. Is Rigor Mortis.esp on?", Has(kKhajiit) ? "ready" : "missing", Has(kArgonian) ? "ready" : "missing");
+			SKSE::log::info("People: textures {}, bodies {}, for Khajiit {}, for Argonians {}, for orcs {} ({} races), for elves {} ({} races)", pale && rotten && paleColors && rottenColors && leather && leatherColors && bloated && bloatedColors ? "ready" : "missing", dried && bones ? "ready" : "missing. Is Rigor Mortis.esp on?", Has(kKhajiit) ? "ready" : "missing", Has(kArgonian) ? "ready" : "missing", Has(kOrc) ? "ready" : "missing", orcs.size(), Has(kElf) ? "ready" : "missing", elves.size());
 		}
 
 		bool Is(RE::Actor* a_actor) const
@@ -2166,12 +2237,14 @@ namespace
 			SKSE::log::info("Dried heads of beasts: next to the game's, draugr here are {:.2f} {:.2f} {:.2f}, shine {:.2f}{}. Colours {}, shine {}", by[0], by[1], by[2], by[3], color ? "" : " (picture not understood)", first, second);
 		}
 
-		// A draugr is a dried out Nord. Khajiit and Argonians have dried bodies and skeletons of their own, with a head and a tail
+		// A draugr is a dried out Nord. Khajiit and Argonians have dried bodies and skeletons of their own, with a head and a tail, and orcs
+		// and elves have some with a head like theirs
 		Kind KindOf(RE::Actor* a_actor) const
 		{
 			const auto race = a_actor->GetRace();
 			if (!race || !beast || (!race->HasKeyword(beast) && !a_actor->HasKeyword(beast))) {
-				return kMan;
+				const auto in = [&](Kind a_kind, const auto& a_races) { return Has(a_kind) && std::ranges::find(a_races, race) != a_races.end(); };
+				return in(kOrc, orcs) ? kOrc : in(kElf, elves) ? kElf : kMan;
 			}
 			const auto known = [&](const RE::TESRace* a_race) { return !a_race ? kOther : a_race == khajiit ? kKhajiit : a_race == argonian ? kArgonian : kOther; };
 			auto       kind = known(race);
@@ -2425,8 +2498,136 @@ namespace
 			return feature == RE::BSShaderMaterial::Feature::kFaceGen || feature == RE::BSShaderMaterial::Feature::kFaceGenRGBTint;
 		}
 
+		// Our skeleton is made for the limbs of the game's own people. Skeleton mods give each race its own, and longer ones left
+		// gaps at the knees. This stretches each of its limb bones to the next joint of the body that wears it. Main thread only
+		static void FitLimbs(RE::Actor* a_actor)
+		{
+			// The game keeps one spelling of each name, from whichever file came first: "LeftArm" may well be "leftarm" here
+			const auto starts = [](std::string_view a_name, std::string_view a_with) {
+				return a_name.size() >= a_with.size() && std::ranges::equal(a_name.substr(0, a_with.size()), a_with, [](unsigned char a_left, unsigned char a_right) { return std::tolower(a_left) == std::tolower(a_right); });
+			};
+			const auto same = [&](std::string_view a_name, std::string_view a_other) { return a_name.size() == a_other.size() && starts(a_name, a_other); };
+			struct Limb
+			{
+				std::string_view bone;
+				const char*      next[2];  // left, right
+				float            length;   // what the skeleton is made for
+			};
+			static constexpr Limb limbs[]{
+				{ "Thigh [", { "NPC L Calf [LClf]", "NPC R Calf [RClf]" }, 35.60f },
+				{ "Calf [", { "NPC L Foot [Lft ]", "NPC R Foot [Rft ]" }, 27.95f },
+				{ "UpperArm [", { "NPC L Forearm [LLar]", "NPC R Forearm [RLar]" }, 22.83f },
+				{ "Forearm [", { "NPC L Hand [LHnd]", "NPC R Hand [RHnd]" }, 16.05f }
+			};
+			// Ours hold a reference to both, so the game never deletes a copy: we do, once nobody else has it
+			struct Copy
+			{
+				RE::NiPointer<RE::NiSkinData> from;
+				RE::NiPointer<RE::NiSkinData> to;
+			};
+			static std::vector<Copy> copies;
+
+			const auto model = a_actor->Get3D(false);
+			if (!model) {
+				return;
+			}
+			RE::BSVisit::TraverseScenegraphGeometries(model, [&](RE::BSGeometry* a_geometry) {
+				const std::string_view shape(a_geometry->name.c_str() ? a_geometry->name.c_str() : "");
+				if (!same(shape, "LeftLeg") && !same(shape, "RightLeg") && !same(shape, "LeftArm") && !same(shape, "RightArm")) {
+					return RE::BSVisit::BSVisitControl::kContinue;
+				}
+				const auto skin = a_geometry->GetGeometryRuntimeData().skinInstance.get();
+				const auto from = skin ? skin->skinData.get() : nullptr;
+				if (!from || !from->boneData || !from->bones || !skin->bones || std::ranges::any_of(copies, [&](const Copy& a_copy) { return a_copy.to.get() == from; })) {
+					return RE::BSVisit::BSVisitControl::kContinue;
+				}
+				std::vector<std::pair<std::uint32_t, RE::NiPoint3>> fits;  // the bone, and where its far end goes for each unit of length
+				for (std::uint32_t i = 0; i < from->bones; ++i) {
+					const auto             bone = skin->bones[i];
+					const std::string_view name(bone && bone->name.c_str() ? bone->name.c_str() : "");
+					if (!starts(name, "NPC L ") && !starts(name, "NPC R ")) {
+						continue;
+					}
+					const auto limb = std::ranges::find_if(limbs, [&](const Limb& a_limb) { return starts(name.substr(6), a_limb.bone); });
+					if (limb == std::end(limbs)) {
+						continue;
+					}
+					// The next joint as this bone sees it. There may be other nodes between the two
+					RE::NiAVObject* node = bone->GetObjectByName(limb->next[name[4] == 'R' || name[4] == 'r' ? 1 : 0]);
+					RE::NiPoint3    at;
+					int             steps = 0;
+					for (; node && node != bone && steps < 16; node = node->parent, ++steps) {
+						at = node->local.rotate * at * node->local.scale + node->local.translate;
+					}
+					if (node != bone || !steps) {
+						continue;  // cut off
+					}
+					const RE::NiPoint3 to = at / limb->length;
+					// This also turns down what isn't a number
+					if (!(to.z > 0.5f && to.z < 2.0f && std::abs(to.x) < 0.5f && std::abs(to.y) < 0.5f)) {
+						continue;
+					}
+					if (std::abs(to.x) > 0.01f || std::abs(to.y) > 0.01f || std::abs(to.z - 1.0f) > 0.01f) {
+						fits.emplace_back(i, to);
+					}
+				}
+				if (fits.empty()) {
+					return RE::BSVisit::BSVisitControl::kContinue;
+				}
+				std::erase_if(copies, [](Copy& a_copy) {
+					if (a_copy.to->GetRefCount() > 1) {
+						return false;
+					}
+					const auto old = a_copy.to.get();
+					old->skinPartition.reset();
+					RE::free(old->boneData);
+					old->IncRefCount();
+					a_copy.to.reset();  // one is left, so the game's own delete isn't called
+					RE::free(old);
+					return true;
+				});
+				const auto size = sizeof(RE::NiSkinData::BoneData) * from->bones;
+				const auto to = static_cast<RE::NiSkinData*>(RE::malloc(sizeof(RE::NiSkinData)));
+				const auto bones = static_cast<RE::NiSkinData::BoneData*>(RE::malloc(size));
+				if (!to || !bones) {
+					RE::free(to);
+					RE::free(bones);
+					return RE::BSVisit::BSVisitControl::kContinue;
+				}
+				std::memset(static_cast<void*>(to), 0, sizeof(RE::NiSkinData));
+				std::memcpy(static_cast<void*>(to), static_cast<const void*>(from), sizeof(void*));  // what kind of object it is
+				std::memcpy(static_cast<void*>(bones), from->boneData, size);
+				to->skinPartition = from->skinPartition;
+				to->rootParentToSkin = from->rootParentToSkin;
+				to->boneData = bones;
+				to->bones = from->bones;
+				for (std::uint32_t i = 0; i < from->bones; ++i) {
+					bones[i].boneVertData = nullptr;  // the original's, and only used while loading
+					bones[i].verts = 0;
+				}
+				std::string told;
+				for (const auto& [i, by] : fits) {
+					auto& turn = bones[i].skinToBone.rotate.entry;
+					auto& move = bones[i].skinToBone.translate;
+					for (int k = 0; k < 3; ++k) {
+						const float along = turn[2][k];
+						turn[0][k] += by.x * along;
+						turn[1][k] += by.y * along;
+						turn[2][k] = by.z * along;
+					}
+					move = { move.x + by.x * move.z, move.y + by.y * move.z, by.z * move.z };
+					bones[i].bound.radius *= (std::max)(1.0f, by.z) + std::abs(by.x) + std::abs(by.y);
+					told += fmt::format(" {:.2f}", by.z);
+				}
+				copies.push_back({ RE::NiPointer(from), RE::NiPointer(to) });
+				skin->skinData = copies.back().to;
+				SKSE::log::info("[{:08X}] {}: {} fitted to the joints,{}. {} copies", a_actor->GetFormID(), a_actor->GetName(), shape, told, copies.size());
+				return RE::BSVisit::BSVisitControl::kContinue;
+			});
+		}
+
 		// Clothes bring the skin that shows between them, and the head is the person's own. Both have to be hidden, or shown
-		// again if the body lives. Hair and beard stay on the dried body
+		// again if the body lives. Hair and beard stay, on the skeleton only if the settings say so
 		static void HideFlesh(RE::Actor* a_actor, bool a_hide, bool a_hair)
 		{
 			using Feature = RE::BSShaderMaterial::Feature;
@@ -2437,11 +2638,11 @@ namespace
 					const auto feature = shader && shader->material ? shader->material->GetFeature() : Feature::kNone;
 					bool       flesh = feature == Feature::kFaceGen || feature == Feature::kFaceGenRGBTint;
 					if (!a_head && !flesh) {
-						flesh = IsGore(a_geometry);
+						flesh = IsGore(a_geometry) || (feature == Feature::kHairTint && (!a_hide || !a_hair));  // some hair hangs outside the head: wigs, and hair that moves
 					}
 					if (a_head && !flesh) {
 						const std::string_view name(a_geometry->name.c_str() ? a_geometry->name.c_str() : "");
-						flesh = feature != Feature::kHairTint || !a_hair || name.contains("Brow") || name.contains("brow");
+						flesh = feature != Feature::kHairTint || !a_hide || !a_hair || name.contains("Brow") || name.contains("brow");
 					}
 					if (flesh && a_geometry->GetAppCulled() != a_hide) {
 						a_geometry->SetAppCulled(a_hide);
@@ -2505,7 +2706,7 @@ namespace
 					}
 					if (!actor->GetWornArmor(body->GetFormID())) {
 						manager->EquipObject(actor, body, nullptr, 1, nullptr, false, true, false, true);
-						SKSE::log::info("[{:08X}] {} now has the body of a {}{}: {}", actor->GetFormID(), actor->GetName(), kind == kKhajiit ? "Khajiit " : kind == kArgonian ? "Argonian " : "", a_shape == kDraugr ? "draugr" : "skeleton",
+						SKSE::log::info("[{:08X}] {} now has the body of a {}{}: {}", actor->GetFormID(), actor->GetName(), kind == kKhajiit ? "Khajiit " : kind == kArgonian ? "Argonian " : kind == kOrc ? "orc " : kind == kElf ? "elf " : "", a_shape == kDraugr ? "draugr" : "skeleton",
 							actor->GetWornArmor(body->GetFormID()) ? "worn" : "NOT worn");
 					}
 				}
@@ -2632,6 +2833,8 @@ namespace
 		RE::NiPointer<RE::NiTexture>         heads[2];           // kept, or the game would load them anew without our change
 		RE::TESRace*                         khajiit = nullptr;
 		RE::TESRace*                         argonian = nullptr;
+		std::vector<RE::TESRace*>            orcs;
+		std::vector<RE::TESRace*>            elves;
 		RE::BGSKeyword*                      npc = nullptr;
 		RE::BGSKeyword*                      beast = nullptr;
 		std::unordered_map<RE::FormID, Skin> skins;
@@ -3826,6 +4029,128 @@ namespace
 		                                              "fresh";
 	}
 
+	class UndeadFX
+	{
+	public:
+		// Its spell on the raised dead has a part for the body and one for the glowing eyes, each with conditions that the game keeps
+		// checking. The part for the body gets one more: not on those who had started to rot, who look like it by our means already
+		void Load()
+		{
+			const auto data = RE::TESDataHandler::GetSingleton();
+			constexpr const char* file = "UndeadFX.esp";
+			if (!data->LookupModByName(file)) {
+				return;
+			}
+			ours = data->LookupForm<RE::TESFaction>(0x816, "Rigor Mortis.esp");
+			constexpr std::array bodies{ 0x50CBFu, 0x1161Cu, 0x50CBEu, 0x331Fu };  // dried, bones; each new and old
+			for (std::size_t i = 0; i < bodies.size(); ++i) {
+				worn[i] = data->LookupForm<RE::TESObjectARMO>(bodies[i], file);
+			}
+			constexpr std::array parts{ 0x51224u, 0x51225u, 0x17C7Eu };
+			spells = { data->LookupForm<RE::SpellItem>(0x51226, file), data->LookupForm<RE::SpellItem>(0x1831, file), data->LookupForm<RE::SpellItem>(0xCFEA, file) };  // new, old, and the eyes of the old one
+			for (const auto spell : spells) {
+				if (!spell || !ours) {
+					continue;
+				}
+				for (const auto effect : spell->effects) {
+					if (!effect || !effect->baseEffect || std::ranges::none_of(parts, [&](const RE::FormID a_id) { return effect->baseEffect == data->LookupForm(a_id, file); })) {
+						continue;
+					}
+					const auto item = new RE::TESConditionItem();
+					item->data.functionData.function = RE::FUNCTION_DATA::FunctionID::kGetInFaction;
+					item->data.functionData.params[0] = ours;
+					item->data.functionData.params[1] = nullptr;
+					item->data.comparisonValue.f = 0.0f;
+					item->data.flags.opCode = RE::CONDITION_ITEM_DATA::OpCode::kEqualTo;
+					item->data.object = RE::CONDITIONITEMOBJECT::kSelf;
+					item->next = effect->conditions.head;
+					effect->conditions.head = item;
+					++held;
+				}
+			}
+			SKSE::log::info("UndeadFX: found, {} parts of its spells leave the rotting to us", held);
+		}
+
+		void Keep(RE::Actor* a_actor, bool a_keep) const
+		{
+			if (!held || a_actor->IsInFaction(ours) == a_keep) {
+				return;
+			}
+			if (a_keep) {
+				a_actor->AddToFaction(ours, 0);
+			} else {
+				a_actor->RemoveFromFaction(ours);
+			}
+			SKSE::log::info("[{:08X}] {}: {}", a_actor->GetFormID(), a_actor->GetName(), a_keep ? "UndeadFX leaves the body to us" : "UndeadFX may have the body");
+		}
+
+		// Which of its bodies someone wears
+		People::Shape Worn(RE::Actor* a_actor) const
+		{
+			for (std::size_t i = 0; held && i < worn.size(); ++i) {
+				if (worn[i] && a_actor->GetWornArmor(worn[i]->GetFormID())) {
+					return i < 2 ? People::kDraugr : People::kSkeleton;
+				}
+			}
+			return People::kOwn;
+		}
+
+		// Its spell stays on the dead, so the eyes of someone raised a second time would stay dark. Given anew they glow
+		void Renew(RE::Actor* a_actor) const
+		{
+			if (!held) {
+				return;
+			}
+			SKSE::GetTaskInterface()->AddTask([this, handle = a_actor->CreateRefHandle()] {
+				const auto ref = handle.get();
+				const auto actor = ref ? ref->As<RE::Actor>() : nullptr;
+				if (actor && Lift(actor)) {
+					SKSE::log::info("[{:08X}] {}: raised again, UndeadFX lights the eyes anew", actor->GetFormID(), actor->GetName());
+				}
+			});
+		}
+
+		void TakeOff(RE::Actor* a_actor) const
+		{
+			SKSE::GetTaskInterface()->AddTask([this, handle = a_actor->CreateRefHandle()] {
+				const auto ref = handle.get();
+				const auto actor = ref ? ref->As<RE::Actor>() : nullptr;
+				const auto manager = RE::ActorEquipManager::GetSingleton();
+				if (!actor || !manager) {
+					return;
+				}
+				Lift(actor);
+				const auto counts = actor->GetInventoryCounts([&](RE::TESBoundObject& a_object) { return std::ranges::find(worn, &a_object) != worn.end(); });
+				for (const auto& [body, count] : counts) {
+					if (count > 0) {
+						manager->UnequipObject(actor, body, nullptr, 1, nullptr, false, true, false, true);
+						actor->RemoveItem(body, count, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
+					}
+				}
+				SKSE::log::info("[{:08X}] {}: took off the body of UndeadFX", actor->GetFormID(), actor->GetName());
+			});
+		}
+
+	private:
+		// UndeadFX gives its spell back by itself, and then only the eyes of it work
+		bool Lift(RE::Actor* a_actor) const
+		{
+			bool any = false;
+			for (const auto spell : spells) {
+				if (spell && a_actor->HasSpell(spell)) {
+					a_actor->RemoveSpell(spell);
+					any = true;
+				}
+			}
+			return any;
+		}
+
+		RE::TESFaction*                    ours = nullptr;
+		std::array<RE::TESObjectARMO*, 4>  worn{};
+		std::array<RE::SpellItem*, 3>      spells{};
+		int                                held = 0;
+	} undeadFX;
+
 	void Tick(RE::Actor* a_actor, Body& a_body)
 	{
 		const auto  place = surroundings.At(a_actor);
@@ -3843,6 +4168,16 @@ namespace
 			Pass(a_body, hours - kWeather, place.lasting);
 		}
 		Pass(a_body, (std::min)(hours, kWeather), place.rate);
+		if (a_body.person && !a_body.beast) {
+			// Raised while fresh, UndeadFX made it a dried body or a skeleton. Now that it fell it stays one, by our means
+			if (const auto shape = undeadFX.Worn(a_actor); shape != People::kOwn) {
+				a_body.clock = (std::max)(a_body.clock, shape == People::kSkeleton ? settings.skeleton : settings.draugr);
+				undeadFX.Keep(a_actor, true);
+				undeadFX.TakeOff(a_actor);
+				a_body.shape = -1;
+			}
+			undeadFX.Keep(a_actor, a_body.clock >= settings.bloatStart);
+		}
 		deathCycle.Tell(a_actor->GetFormID(), a_body.clock);
 
 		const float frosty = std::clamp((a_body.frost - settings.lightFrost) / (settings.frozen - settings.lightFrost), 0.0f, 1.0f);
@@ -4044,6 +4379,7 @@ namespace
 	{
 		frost.Clear(a_actor->GetFormID());
 		people.Clear(a_actor->GetFormID());
+		undeadFX.Keep(a_actor, false);
 		if (a_body.shape > People::kOwn) {
 			people.Dress(a_actor, People::kOwn);
 		}
@@ -4077,19 +4413,29 @@ namespace
 		a_body.raised = false;
 		a_body.joints.clear();
 		a_body.shape = -1;
+		if (a_body.loaded) {  // not right after loading a save, when it was walking already
+			undeadFX.Renew(a_actor);
+		}
 		SKSE::log::info("[{:08X}] {}: raised, stays as it is at {:.1f} hours", id, a_actor->GetName(), a_body.clock);
 	}
 
 	// Once a second while it walks
 	void Walk(RE::Actor* a_actor, Body& a_body)
 	{
-		const bool first = !a_body.loaded || a_body.shape < 0;
+		bool first = !a_body.loaded || a_body.shape < 0;
 		a_body.loaded = true;
 		a_body.updated = Now();
 		a_body.person = people.Is(a_actor);
 		a_body.beast = a_body.person && people.IsBeast(a_actor);
 		if (!a_body.person) {
 			return;
+		}
+		if (!a_body.beast) {
+			undeadFX.Keep(a_actor, true);
+			if (undeadFX.Worn(a_actor) != People::kOwn) {
+				undeadFX.TakeOff(a_actor);
+				first = true;  // ours goes on right after
+			}
 		}
 		people.Set(a_actor, a_body.clock, first, a_body.beast);
 		if (first) {
@@ -4127,6 +4473,17 @@ namespace
 					Release(actor.get(), known->second);
 					stains.Clear(id);
 					bodies.erase(known);
+				} else if (settings.raisedRot && !actor->IsDead() && !surroundings.Spared(actor.get()) && IsRaised(actor.get()) && people.Is(actor.get()) && !people.IsBeast(actor.get())) {
+					// Raised while fresh, and UndeadFX has made it a dried body or a skeleton. It gets ours of the same kind instead
+					if (const auto shape = undeadFX.Worn(actor.get()); shape != People::kOwn) {
+						Body body;
+						body.race = race;
+						body.updated = Now();
+						body.clock = shape == People::kSkeleton ? settings.skeleton : settings.draugr;
+						auto& added = bodies[id] = std::move(body);
+						Rise(actor.get(), added);
+						Walk(actor.get(), added);
+					}
 				}
 				continue;
 			}
@@ -4355,6 +4712,9 @@ namespace
 						if (body.shape > People::kOwn) {
 							People::HideFlesh(actor, true, body.shape == People::kDraugr || settings.skeletonHair);
 						}
+						if (body.shape == People::kSkeleton) {
+							People::FitLimbs(actor);
+						}
 					}
 					continue;  // the next look lets go of it, or sees that it was raised
 				}
@@ -4374,6 +4734,9 @@ namespace
 				}
 				if (body.shape > People::kOwn) {
 					People::HideFlesh(actor, true, body.shape == People::kDraugr || settings.skeletonHair);
+				}
+				if (body.shape == People::kSkeleton) {
+					People::FitLimbs(actor);
 				}
 				if (body.settle > 0.0f) {
 					body.settle -= passed;
@@ -4581,6 +4944,7 @@ namespace
 				PlayerUpdate::func = table.write_vfunc(0xAD, PlayerUpdate::thunk);
 				frost.Load();
 				people.Load();
+				undeadFX.Load();
 				surroundings.Load();
 				deathCycle.Connect();
 				keeper.Install();
