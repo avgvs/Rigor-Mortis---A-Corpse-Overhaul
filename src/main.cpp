@@ -1,4 +1,4 @@
-// Rigor Mortis - A Corpse Overhaul (first called Stages of Death). 1.0.1: bodies stiffen with time, freeze on snow and thaw somewhere warm.
+// Rigor Mortis - A Corpse Overhaul (first called Stages of Death). 1.1.0: bodies stiffen with time, freeze on snow and thaw somewhere warm.
 // A ragdoll's joints have a friction limit: the torque below which they do not turn. Raising it makes a body stiff in the
 // pose it lies in, and a hard enough pull still bends it. In rigor mortis, a joint bent far enough gets its own friction
 // back and stays loose. The game makes the joints anew each time a body loads, so only the state of each body is saved.
@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -32,7 +33,7 @@
 #include "Wounds.h"
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 1, 0, 1, 0 },
+	.Version = REL::Version{ 1, 1, 0, 0 },
 	.Name = "RigorMortis",
 	.Author = "A.V.G.V.S",
 	.RuntimeCompatibility = SKSE::VersionIndependence::AddressLibrary);
@@ -45,6 +46,7 @@ namespace
 	{
 		// Game hours. Which speed: 1 = quick, 2 = realistic, 3 = the times in the file
 		float speed = 1.0f;
+		float last = 0.0f;  // the stage where bodies stop: 0 = none, 1 = swollen, 2 = rotten, 3 = dried out
 		float rigorStart = 2.0f;
 		float rigorFull = 6.0f;
 		float rigorEnd = 12.0f;
@@ -52,6 +54,7 @@ namespace
 		float bones = 36.0f;
 		// People
 		bool  people = true;
+		bool  raisedRot = true;  // the raised dead look as rotten as they were
 		float bloatStart = 12.0f;
 		float bloatFull = 30.0f;
 		float rotStart = 36.0f;
@@ -88,10 +91,11 @@ namespace
 		float snapAngle = 8.0f;
 		bool  snap = true;
 		// Look
-		float lightAmount = 0.8f;
-		float solidAmount = 0.95f;
-		float edge = 0.3f;
-		float brightness = 0.85f;
+		float firstAmount = 0.6f;  // light frost
+		float lightAmount = 0.6f;  // frozen solid
+		float solidAmount = 0.0f;  // 0 = a frozen body keeps the light frost, and what it wears can still be seen
+		float edge = 0.2f;
+		float brightness = 0.65f;
 		float tiles = 3.0f;
 		float fade = 3.0f;
 		bool  lit = true;
@@ -124,6 +128,7 @@ namespace
 			a_value = value != 0.0f;
 		};
 		number("Speed", "iSpeed", settings.speed);
+		number("Speed", "iLastStage", settings.last);
 		const Settings quick;
 		const auto     times = [&](std::initializer_list<float> a_values) {
 			auto value = a_values.begin();
@@ -157,6 +162,7 @@ namespace
 		number("Bodies", "iMostKept", settings.keepMost);
 		settings.keepMost = std::clamp(settings.keepMost, 1.0f, 100.0f);
 		flag("People", "bPeopleRot", settings.people);
+		flag("People", "bRaisedStayRotten", settings.raisedRot);
 		number("People", "fRotTiles", settings.rotTiles);
 		number("People", "fPaleness", settings.pale);
 		flag("People", "bSkeletonHair", settings.skeletonHair);
@@ -183,6 +189,7 @@ namespace
 		number("Stiffness", "fSnapTorque", settings.snapTorque);
 		number("Stiffness", "fSnapAngle", settings.snapAngle);
 		flag("Stiffness", "bSnapFrozenLimbs", settings.snap);
+		number("Look", "fFirstFrost", settings.firstAmount);
 		number("Look", "fLightFrost", settings.lightAmount);
 		number("Look", "fSolidFrost", settings.solidAmount);
 		number("Look", "fFrostEdge", settings.edge);
@@ -258,6 +265,7 @@ namespace
 		bool  person = false;  // one that rots by our own means
 		bool  beast = false;   // Argonian or Khajiit: never looks like a draugr
 		int   shape = -1;      // the body it wears: own, draugr, skeleton. -1 = not looked at yet
+		bool  walks = false;   // raised from the dead. It keeps its look, and goes on rotting from there when it falls again
 		bool  letGo = false;   // was kept, and no longer is. Saved with the list of those
 		bool  raised = false;  // its joints have more friction than their own
 		std::string_view why;  // what its place was last called, for the log
@@ -370,16 +378,43 @@ namespace
 		return 1.0f;
 	}
 
-	// ---------- Dismembering Framework, only if it is installed ----------
+	// ---------- Dismembering Framework or Flesh and Steel, only if one of them is installed ----------
+	enum class Cutter
+	{
+		kNone,
+		kFramework,
+		kFleshAndSteel
+	};
+
+	// With both, the framework cuts
+	Cutter GetCutter()
+	{
+		static const Cutter installed = GetModuleHandleA("DismemberingFramework.dll") ? Cutter::kFramework :
+		                                GetModuleHandleA("Dismemberment.dll")         ? Cutter::kFleshAndSteel :
+		                                                                                Cutter::kNone;
+		return installed;
+	}
+
 	bool CanCut()
 	{
-		static const bool installed = GetModuleHandleA("DismemberingFramework.dll") != nullptr;
-		return installed && settings.snap;
+		return GetCutter() != Cutter::kNone && settings.snap;
+	}
+
+	// Flesh and Steel counts limbs: 1 right arm, 2 left arm, 3 right leg, 4 left leg, 5 the neck. 0 = none of them
+	int LimbOf(std::string_view a_bone)
+	{
+		static constexpr std::pair<std::string_view, int> kLimbs[]{ { "NPC R Forearm", 1 }, { "NPC L Forearm", 2 }, { "NPC R Calf", 3 }, { "NPC L Calf", 4 }, { "NPC Neck", 5 },
+			{ "Canine_RFrontLeg2", 1 }, { "Canine_LFrontLeg2", 2 }, { "Canine_RBackLeg2", 3 }, { "Canine_LBackLeg2", 4 }, { "Canine_Neck2", 5 } };
+		const auto limb = std::ranges::find_if(kLimbs, [&](const auto& a_known) { return a_bone.starts_with(a_known.first); });
+		return limb != std::end(kLimbs) ? limb->second : 0;
 	}
 
 	// The bones its asset packs have a stump and a severed limb for
 	bool IsCuttable(std::string_view a_bone)
 	{
+		if (GetCutter() == Cutter::kFleshAndSteel) {
+			return LimbOf(a_bone) != 0;
+		}
 		static constexpr std::string_view kBones[]{ "NPC L Calf", "NPC R Calf", "NPC L Forearm", "NPC R Forearm", "NPC Neck", "Canine_LBackLeg2",
 			"Canine_RBackLeg2", "Canine_LFrontLeg2", "Canine_RFrontLeg2", "Canine_Neck2", "Canine_Tail1" };
 		return std::ranges::any_of(kBones, [&](std::string_view a_known) { return a_bone.starts_with(a_known); });
@@ -392,6 +427,85 @@ namespace
 		return a_geometry->name == "MudboundShell";
 	}
 
+	// ---------- Loose pieces ----------
+	// What Flesh and Steel cuts off is no item, only a model that hangs beside the one of the body and is named after it
+	class Pieces
+	{
+	public:
+		struct Piece
+		{
+			RE::NiPointer<RE::NiAVObject> model;
+			bool                          fresh = true;  // not painted yet
+		};
+
+		// A few times a second, with the models of the bodies around
+		void Look(const std::vector<std::pair<RE::NiAVObject*, RE::TESObjectCELL*>>& a_bodies)
+		{
+			std::unordered_set<RE::NiNode*> places;
+			for (const auto& [model, cell] : a_bodies) {
+				if (model && model->parent) {
+					places.insert(model->parent);
+				}
+				const auto loaded = cell ? cell->GetRuntimeData().loadedData : nullptr;
+				if (loaded && loaded->cell3D) {
+					places.insert(loaded->cell3D.get());
+				}
+			}
+			for (const auto& [id, list] : all) {
+				for (const auto& piece : list) {
+					if (piece.model->parent) {
+						places.insert(piece.model->parent);  // the body may have been carried away from it
+					}
+				}
+			}
+			std::unordered_map<RE::FormID, std::vector<Piece>> found;
+			for (const auto place : places) {
+				for (const auto& child : place->GetChildren()) {
+					const auto id = child ? OwnerOf(child->name.c_str()) : 0;
+					if (!id) {
+						continue;
+					}
+					const auto known = all.find(id);
+					const bool old = known != all.end() && std::ranges::any_of(known->second, [&](const Piece& a_piece) { return a_piece.model == child && !a_piece.fresh; });
+					found[id].push_back({ child, !old });
+				}
+			}
+			for (const auto& [id, list] : found) {
+				if (const auto known = all.find(id); known == all.end() || known->second.size() != list.size()) {
+					SKSE::log::info("[{:08X}] {} loose pieces", id, list.size());
+				}
+			}
+			all = std::move(found);
+		}
+
+		std::vector<Piece>* Of(RE::FormID a_body)
+		{
+			const auto it = all.find(a_body);
+			return it != all.end() ? &it->second : nullptr;
+		}
+
+		void Forget()
+		{
+			all.clear();
+		}
+
+	private:
+		static RE::FormID OwnerOf(const char* a_name)
+		{
+			constexpr std::string_view start = "G2CutPiece";
+			const std::string_view     name(a_name ? a_name : "");
+			RE::FormID                 id = 0;
+			if (name.size() < start.size() + 8 || !name.starts_with(start)) {
+				return 0;
+			}
+			const auto digits = name.data() + start.size();
+			const auto end = std::from_chars(digits, digits + 8, id, 16);
+			return end.ec == std::errc() && end.ptr == digits + 8 ? id : 0;
+		}
+
+		std::unordered_map<RE::FormID, std::vector<Piece>> all;
+	} pieces;
+
 	// ---------- Frost ----------
 	// Every shape of a model has room for one layer painted over it, which spells use. The frost goes in there by hand and not
 	// as one of the game's own effects: those start over when the model changes, such as when a limb comes off, and are
@@ -401,9 +515,10 @@ namespace
 	public:
 		void Load()
 		{
+			RE::BSShaderManager::GetTexture("textures\\effects\\LVX_FrostFirst.dds", true, begin, false);
 			RE::BSShaderManager::GetTexture("textures\\effects\\LVX_FrostLight.dds", true, light, false);
 			RE::BSShaderManager::GetTexture("textures\\effects\\LVX_FrostSolid.dds", true, solid, false);
-			SKSE::log::info("Frost textures: {}", light && solid ? "ready" : "missing");
+			SKSE::log::info("Frost textures: {}", begin && light && solid ? "ready" : "missing");
 		}
 
 		void Clear(RE::FormID a_actor)
@@ -412,12 +527,18 @@ namespace
 			if (it == coats.end()) {
 				return;
 			}
+			const auto wipe = [&](RE::BSShaderProperty* a_shader) {
+				if (a_shader->effectData == it->second.paint) {
+					a_shader->SetEffectShaderData(nullptr);
+				}
+			};
 			for (const auto& handle : it->second.refs) {
-				ForEachPart(handle.get().get(), [&](RE::BSShaderProperty* a_shader) {
-					if (a_shader->effectData == it->second.paint) {
-						a_shader->SetEffectShaderData(nullptr);
-					}
-				});
+				ForEachPart(handle.get().get(), wipe);
+			}
+			if (const auto loose = pieces.Of(a_actor)) {
+				for (const auto& piece : *loose) {
+					ForEachPart(piece.model.get(), wipe);
+				}
 			}
 			coats.erase(it);
 		}
@@ -428,8 +549,9 @@ namespace
 			const auto  id = a_actor->GetFormID();
 			const bool  frozen = a_frost >= settings.frozen;
 			const float first = settings.lightFrost * 0.5f;  // the first crystals show before it counts as frosted
-			const float amount = frozen ? settings.solidAmount : settings.lightAmount * std::clamp((a_frost - first) / settings.lightFrost, 0.0f, 1.0f);
-			const auto& texture = frozen ? solid : light;
+			const bool  thick = frozen && settings.solidAmount > 0.0f;
+			const float amount = thick ? settings.solidAmount : frozen ? settings.lightAmount : settings.firstAmount * std::clamp((a_frost - first) / settings.lightFrost, 0.0f, 1.0f);
+			const auto& texture = thick ? solid : frozen ? light : begin;
 			const auto  known = coats.find(id);
 			if (!texture || (known == coats.end() && amount <= 0.0f)) {
 				return;
@@ -458,7 +580,8 @@ namespace
 			paint.baseTexture = texture;
 			paint.fillColor = { shade, shade, shade, paint.fillColor.alpha };
 			paint.rimColor = { shade, shade, shade, paint.fillColor.alpha };
-			coat.full = frozen ? settings.solidAmount : settings.lightAmount;
+			coat.full = thick ? settings.solidAmount : frozen ? settings.lightAmount : settings.firstAmount;
+			coat.rim = frozen ? 1.0f : 0.4f;
 			paint.edgeExponent = 2.0f;
 			paint.uScale = paint.vScale = settings.tiles;
 			paint.lighting = settings.lit;
@@ -500,9 +623,10 @@ namespace
 				int painted = 0;
 				int  taken = 0;
 				bool limb = false;
+				bool fresh = false;
 				const auto paint = [&](RE::BSShaderProperty* a_shader) {
 					const bool other = a_shader->effectData && a_shader->effectData != coat.paint;
-					if (!a_shader->effectData || (coat.changed && !other) || (other && limb && IsThick(coat))) {
+					if (!a_shader->effectData || ((coat.changed || fresh) && !other) || (other && limb && IsThick(coat))) {
 						taken += other;
 						a_shader->SetEffectShaderData(coat.paint);
 						++painted;
@@ -513,6 +637,14 @@ namespace
 					const auto ref = handle.get();
 					limb = ref && !ref->As<RE::Actor>();
 					ForEachPart(ref.get(), paint);
+				}
+				if (const auto loose = pieces.Of(id)) {
+					limb = true;
+					for (auto& piece : *loose) {
+						fresh = piece.fresh;
+						ForEachPart(piece.model.get(), paint);
+						piece.fresh = false;
+					}
 				}
 				if (painted && (painted != coat.logged || (taken && !coat.taken))) {
 					SKSE::log::info("[{:08X}] frost on {} parts, {} of them on a limb and taken from another effect", id, painted, taken);
@@ -534,6 +666,7 @@ namespace
 			RE::BSTSmartPointer<RE::BSEffectShaderData> paint;
 			std::vector<RE::ObjectRefHandle>            refs;  // the body and its severed limbs
 			float                                       amount = 0.0f;
+			float                                       rim = 1.0f;
 			float                                       full = 1.0f;  // of the stage it is in
 			float                                       from = 0.0f;
 			float                                       now = 0.0f;
@@ -575,7 +708,7 @@ namespace
 
 		static bool IsThick(const Coat& a_coat)
 		{
-			return a_coat.now >= 0.3f * settings.lightAmount && a_coat.now > 0.0f;
+			return a_coat.now >= 0.3f * a_coat.full && a_coat.now > 0.0f;
 		}
 
 		static void Grow(Coat& a_coat, float a_delta)
@@ -587,7 +720,7 @@ namespace
 			const float full = (std::max)(0.01f, a_coat.full);
 			const float share = std::clamp(a_coat.now / full, 0.0f, 1.0f);
 			a_coat.paint->baseFillAlpha = full;
-			a_coat.paint->baseRimAlpha = settings.solidAmount > 0.0f ? settings.edge * (std::min)(1.0f, full / settings.solidAmount) : 0.0f;
+			a_coat.paint->baseRimAlpha = a_coat.rim * settings.edge * (std::min)(1.0f, full / (settings.solidAmount > 0.0f ? settings.solidAmount : 0.75f));
 			if (std::abs(a_coat.paint->fillColor.alpha - share) > 0.004f || (share >= 1.0f && a_coat.paint->fillColor.alpha != 1.0f)) {
 				a_coat.paint->fillColor.alpha = a_coat.paint->rimColor.alpha = share;
 				a_coat.changed = true;
@@ -596,11 +729,15 @@ namespace
 
 		static void ForEachPart(RE::TESObjectREFR* a_ref, const std::function<void(RE::BSShaderProperty*)>& a_function)
 		{
-			const auto model = a_ref ? a_ref->Get3D() : nullptr;
-			if (!model) {
+			ForEachPart(a_ref ? a_ref->Get3D() : nullptr, a_function);
+		}
+
+		static void ForEachPart(RE::NiAVObject* a_model, const std::function<void(RE::BSShaderProperty*)>& a_function)
+		{
+			if (!a_model) {
 				return;
 			}
-			RE::BSVisit::TraverseScenegraphGeometries(model, [&](RE::BSGeometry* a_geometry) {
+			RE::BSVisit::TraverseScenegraphGeometries(a_model, [&](RE::BSGeometry* a_geometry) {
 				const auto property = a_geometry->GetGeometryRuntimeData().properties[RE::BSGeometry::States::kEffect].get();
 				const auto shader = netimmerse_cast<RE::BSShaderProperty*>(property);
 				if (shader && shader->AcceptsEffectData() && !IsDirt(a_geometry)) {
@@ -610,6 +747,7 @@ namespace
 			});
 		}
 
+		RE::NiPointer<RE::NiTexture>         begin;
 		RE::NiPointer<RE::NiTexture>         light;
 		RE::NiPointer<RE::NiTexture>         solid;
 		std::unordered_map<RE::FormID, Coat> coats;
@@ -1971,16 +2109,22 @@ namespace
 			const auto id = a_ref->GetFormID();
 			const bool rots = a_clock >= settings.rotStart;
 			const bool bloats = !rots && a_clock >= settings.bloatStart;
-			const bool dry = (a_beast || a_keep) && a_clock >= settings.draugr;
+			// The body itself is hidden under our dried one or the skeleton, but what Flesh and Steel cut off it still lies there. It dries
+			const bool rest = !a_body && !a_keep && ShapeAt(a_clock, a_beast) != kOwn && pieces.Of(id);
+			const bool dry = (a_beast || a_keep || rest) && a_clock >= settings.draugr;
 			const auto& texture = dry ? leather : rots ? rotten : bloats ? bloated : pale;
 			float       amount = rots ? std::lerp(0.85f, 1.0f, std::clamp((a_clock - settings.rotStart) / (settings.rotFull - settings.rotStart), 0.0f, 1.0f)) :
 			                     bloats ? std::lerp(0.35f, 1.0f, std::clamp((a_clock - settings.bloatStart) / (settings.bloatFull - settings.bloatStart), 0.0f, 1.0f)) :
 			                              settings.pale * a_clock / settings.bloatStart;
-			if ((!a_keep && ShapeAt(a_clock, a_beast) != kOwn) || !texture || amount < 0.01f) {
+			if (rest != (skins.contains(id) && skins[id].rest)) {
+				Clear(id);
+			}
+			if ((!a_keep && !rest && ShapeAt(a_clock, a_beast) != kOwn) || !texture || amount < 0.01f) {
 				Clear(id);
 				return;
 			}
 			auto& skin = skins[id];
+			skin.rest = rest;
 			if (!skin.paint) {
 				skin.paint = RE::BSTSmartPointer<RE::BSEffectShaderData>(new RE::BSEffectShaderData());
 			}
@@ -2018,7 +2162,9 @@ namespace
 				const int   hard = level ? HardArmor(RE::TESForm::LookupByID<RE::Actor>(skin.body)) : 0;
 				step = level && !(hard & kHardBody) ? (hard << 4) + Flesh::kSwell + level - 1 : 0;
 			}
-			carver.Set(a_ref->Get3D(), step, &IsSkin);
+			if (!rest) {
+				carver.Set(a_ref->Get3D(), step, &IsSkin);
+			}
 		}
 
 		void Clear(RE::FormID a_actor)
@@ -2044,6 +2190,15 @@ namespace
 			carver.Update();
 			painter.Update();
 			for (auto& [id, skin] : skins) {
+				// Every frame, or the glow shows for a moment
+				const auto ref = skin.ref.get();
+				const auto actor = ref ? ref->As<RE::Actor>() : nullptr;
+				const bool raised = actor && settings.raisedRot && (actor->AsActorState()->GetLifeState() == RE::ACTOR_LIFE_STATE::kReanimate || actor->IsCommandedActor());
+				if (raised != skin.raised) {
+					skin.raised = raised;
+					skin.taken = 0;
+					SKSE::log::info("[{:08X}] skin of {}, life state {}, dead {}", id, raised ? "a raised body" : "a body that is no longer raised", actor ? static_cast<int>(actor->AsActorState()->GetLifeState()) : -1, actor && actor->IsDead());
+				}
 				const float step = a_delta * 0.3f;
 				skin.now += std::clamp(skin.amount - skin.now, -step, step);
 				if (std::abs(skin.paint->fillColor.alpha - skin.now) > 0.004f || (skin.now == skin.amount && skin.paint->fillColor.alpha != skin.now)) {
@@ -2058,14 +2213,27 @@ namespace
 				}
 				const auto ice = frost.PaintOf(skin.body);
 				const bool frosted = ice.first && ice.second >= skin.now;
+				int        taken = 0;
 				ForEachSkin(skin, [&](RE::BSGeometry* a_geometry, RE::BSShaderProperty* a_shader) {
 					const auto& has = a_shader->effectData;
 					const auto  part = PartOf(skin, a_geometry);
 					const auto& wanted = frosted ? ice.first : part ? part->paint : has;
 					if (part && (!has || has == part->paint || has == ice.first) && (has != wanted || (part->changed && has == part->paint))) {
 						a_shader->SetEffectShaderData(wanted);
+					} else if (part && skin.raised && has != wanted) {
+						a_shader->SetEffectShaderData(wanted);  // the glow stays on what it wears
+						++taken;
 					}
 				});
+				if (taken) {
+					++skin.taken;
+					if (skin.taken == 1 || skin.taken == 60) {
+						SKSE::log::info("[{:08X}] took {} parts of skin back from a spell, {} times", id, taken, skin.taken);
+					}
+					if (skin.taken == 60) {
+						EndGlow(skin.ref);  // it keeps coming back, so it has to go altogether
+					}
+				}
 				for (auto& part : skin.parts) {
 					part.changed = false;
 				}
@@ -2073,11 +2241,25 @@ namespace
 			}
 		}
 
+		static void EndGlow(const RE::ObjectRefHandle& a_target)
+		{
+			if (const auto lists = RE::ProcessLists::GetSingleton()) {
+				lists->ForEachShaderEffect([&](RE::ShaderReferenceEffect* a_effect) {
+					if (a_effect && !a_effect->finished && a_effect->target == a_target) {
+						a_effect->finished = true;
+						SKSE::log::info("  ended effect {:08X}", a_effect->effectData ? a_effect->effectData->GetFormID() : 0);
+					}
+					return RE::BSContainer::ForEachResult::kContinue;
+				});
+			}
+		}
+
 		// The raw flesh and the bone the framework puts on a stump and on the end of a limb
 		static bool IsGore(RE::BSGeometry* a_geometry)
 		{
 			const std::string_view name(a_geometry->name.c_str() ? a_geometry->name.c_str() : "");
-			if (name.contains(":Gore") || name.contains(":Bone")) {
+			static const RE::BSFixedString section("G2CutSection");  // of Flesh and Steel
+			if (name.contains(":Gore") || name.contains(":Bone") || name.contains("G2CutSection") || a_geometry->GetExtraData(section)) {
 				return true;
 			}
 			const auto property = a_geometry->GetGeometryRuntimeData().properties[RE::BSGeometry::States::kEffect].get();
@@ -2207,6 +2389,9 @@ namespace
 			RE::ObjectRefHandle                         ref;
 			RE::FormID                                  body = 0;  // whose frost it shares
 			bool                                        dry = false;
+			bool                                        rest = false;  // only its loose pieces
+			bool                                        raised = false;  // by a spell, whose glow has to leave the skin to us
+			int                                         taken = 0;       // frames in which that glow was on the skin
 			float                                       amount = 0.0f;
 			float                                       now = 0.0f;
 		};
@@ -2251,11 +2436,20 @@ namespace
 		static void ForEachSkin(const Skin& a_skin, const std::function<void(RE::BSGeometry*, RE::BSShaderProperty*)>& a_function)
 		{
 			const auto ref = a_skin.ref.get();
-			const auto model = ref ? ref->Get3D() : nullptr;
-			if (!model) {
-				return;
+			if (const auto model = ref ? ref->Get3D() : nullptr; model && !a_skin.rest) {
+				ForEachSkin(a_skin, model, a_function);
 			}
-			RE::BSVisit::TraverseScenegraphGeometries(model, [&](RE::BSGeometry* a_geometry) {
+			const auto loose = ref && ref->GetFormID() == a_skin.body ? pieces.Of(a_skin.body) : nullptr;
+			if (loose) {
+				for (const auto& piece : *loose) {
+					ForEachSkin(a_skin, piece.model.get(), a_function);
+				}
+			}
+		}
+
+		static void ForEachSkin(const Skin& a_skin, RE::NiAVObject* a_model, const std::function<void(RE::BSGeometry*, RE::BSShaderProperty*)>& a_function)
+		{
+			RE::BSVisit::TraverseScenegraphGeometries(a_model, [&](RE::BSGeometry* a_geometry) {
 				const auto property = a_geometry->GetGeometryRuntimeData().properties[RE::BSGeometry::States::kEffect].get();
 				const auto shader = netimmerse_cast<RE::BSLightingShaderProperty*>(property);
 				if (shader && shader->material && shader->AcceptsEffectData() && !IsDirt(a_geometry)) {
@@ -2787,8 +2981,133 @@ namespace
 		std::unordered_set<RE::FormID>                              frosted;       // severed limbs that have theirs
 	} bloodless;
 
+	// Flesh and Steel takes one order for a body at a time and turns the next one down, so they wait here for their turn
+	class Orders
+	{
+	public:
+		void Add(RE::FormID a_body, int a_limb)
+		{
+			const std::scoped_lock guard{ lock };
+			if (std::ranges::none_of(all, [&](const Order& a_order) { return a_order.body == a_body && a_order.limb == a_limb; })) {
+				all.push_back({ a_body, a_limb });
+			}
+		}
+
+		// The limb is off, whoever cut it
+		void Done(RE::FormID a_body, int a_limb)
+		{
+			const std::scoped_lock guard{ lock };
+			std::erase_if(all, [&](const Order& a_order) { return a_order.body == a_body && a_order.limb == a_limb; });
+		}
+
+		void Answer(RE::FormID a_body, int a_limb, bool a_taken)
+		{
+			const std::scoped_lock guard{ lock };
+			SKSE::log::info("[{:08X}] Flesh and Steel {} limb {}", a_body, a_taken ? "took the order for" : "refused to cut", a_limb);
+			if (a_taken) {
+				std::erase_if(all, [&](const Order& a_order) { return a_order.body == a_body && a_order.limb == a_limb; });
+			}
+		}
+
+		void Forget()
+		{
+			const std::scoped_lock guard{ lock };
+			all.clear();
+		}
+
+		void Update(float a_delta);
+
+	private:
+		struct Order
+		{
+			RE::FormID body = 0;
+			int        limb = 0;
+			int        tries = 0;
+			float      wait = 0.0f;  // seconds
+		};
+
+		std::mutex         lock;
+		std::vector<Order> all;
+	} orders;
+
+	class CutAnswer : public RE::BSScript::IStackCallbackFunctor
+	{
+	public:
+		CutAnswer(RE::FormID a_body, int a_limb) :
+			body(a_body), limb(a_limb)
+		{}
+
+		void operator()(RE::BSScript::Variable a_result) override { orders.Answer(body, limb, a_result.IsBool() && a_result.GetBool()); }
+		void SetObject(const RE::BSTSmartPointer<RE::BSScript::Object>&) override {}
+
+	private:
+		RE::FormID body;
+		int        limb;
+	};
+
+	void Orders::Update(float a_delta)
+	{
+		std::vector<std::pair<RE::FormID, int>> now;
+		{
+			const std::scoped_lock         guard{ lock };
+			std::unordered_set<RE::FormID> busy;
+			for (auto& order : all) {
+				order.wait -= a_delta;
+				if (order.wait > 0.0f && order.tries > 0) {
+					busy.insert(order.body);
+				}
+			}
+			std::erase_if(all, [](const Order& a_order) {
+				const bool over = a_order.tries >= 4 && a_order.wait <= 0.0f;
+				if (over) {
+					SKSE::log::info("[{:08X}] limb {} stays on", a_order.body, a_order.limb);
+				}
+				return over;
+			});
+			for (auto& order : all) {
+				if (order.wait <= 0.0f && busy.insert(order.body).second) {
+					++order.tries;
+					order.wait = 0.7f;
+					now.emplace_back(order.body, order.limb);
+				}
+			}
+		}
+		const auto vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+		for (const auto& [body, limb] : now) {
+			auto actor = RE::TESForm::LookupByID<RE::Actor>(body);
+			if (!vm || !actor || !actor->Is3DLoaded()) {
+				Done(body, limb);
+				continue;
+			}
+			RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> callback(new CutAnswer(body, limb));
+			// The elbow and the knee are halfway down
+			const bool sent = limb == 5 ? vm->DispatchStaticCall("FleshAndSteel", "Decapitate", RE::MakeFunctionArguments(std::move(actor)), callback) :
+			                              vm->DispatchStaticCall("FleshAndSteel", "SeverLimb", RE::MakeFunctionArguments(std::move(actor), int(limb), 0.5f), callback);
+			SKSE::log::info("[{:08X}] asked Flesh and Steel to cut limb {}: {}", body, limb, sent ? "sent" : "refused");
+		}
+	}
+
+	// Every cut Flesh and Steel makes
+	class CutWatcher : public RE::BSTEventSink<SKSE::ModCallbackEvent>
+	{
+	public:
+		RE::BSEventNotifyControl ProcessEvent(const SKSE::ModCallbackEvent* a_event, RE::BSTEventSource<SKSE::ModCallbackEvent>*) override
+		{
+			if (a_event && a_event->eventName == "FAS_Dismembered") {
+				const auto body = a_event->sender ? a_event->sender->GetFormID() : 0;
+				SKSE::log::info("[{:08X}] cut by Flesh and Steel: {}", body, a_event->strArg.c_str() ? a_event->strArg.c_str() : "");
+				orders.Done(body, static_cast<int>(a_event->numArg + 0.5f));
+			}
+			return RE::BSEventNotifyControl::kContinue;
+		}
+	};
+
 	void Cut(RE::Actor* a_actor, const std::string& a_bone)
 	{
+		if (GetCutter() == Cutter::kFleshAndSteel) {
+			orders.Add(a_actor->GetFormID(), LimbOf(a_bone));
+			return;
+		}
 		bloodless.Start(a_actor);
 		SKSE::log::info("  blood off for 3 seconds");
 		const auto vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
@@ -2825,7 +3144,7 @@ namespace
 			});
 			const float size = std::clamp(std::pow(mass / 77.0f, 1.33f), 0.02f, 20.0f);
 			if (a_log) {
-				SKSE::log::info("  size {:.2f}, Dismembering Framework: {}", size, CanCut() ? "in use" : "no");
+				SKSE::log::info("  size {:.2f}, limbs cut by: {}", size, !CanCut() ? "nothing" : GetCutter() == Cutter::kFramework ? "Dismembering Framework" : "Flesh and Steel");
 			}
 			ForEachJoint(model, [&](const std::string& a_name, RE::hkpConstraintInstance* a_joint) {
 				const auto friction = Friction(a_joint->data);
@@ -3306,15 +3625,31 @@ namespace
 		return std::clamp((std::min)(coming, going), 0.0f, 1.0f);
 	}
 
+	// The hour at which a body stops changing, if it is to stop at a stage
+	float LastHour(bool a_person)
+	{
+		constexpr float kBefore = 0.05f;
+		if (settings.last < 1.0f || settings.last > 3.0f) {
+			return (std::numeric_limits<float>::max)();
+		}
+		if (!a_person) {
+			return (settings.last < 2.0f ? settings.rot : settings.bones) - kBefore;
+		}
+		return settings.last < 2.0f ? (std::min)((std::max)(settings.bloatFull, settings.rigorEnd), settings.rotStart - kBefore) :
+		       settings.last < 3.0f ? (std::min)(settings.rotFull, settings.draugr - kBefore) :
+		                              settings.skeleton - kBefore;
+	}
+
 	// Step by step, because the frost slows the clock while it grows
 	void Pass(Body& a_body, float a_hours, float a_rate)
 	{
 		const float most = settings.frozen + 1.0f;
 		const float step = (std::max)(0.25f, a_hours / 500.0f);
+		const float last = (std::max)(a_body.clock, LastHour(a_body.person));  // one that is further already stays as it is
 		while (a_hours > 0.0f) {
 			const float part = (std::min)(step, a_hours);
 			a_hours -= part;
-			a_body.clock += part * std::clamp(1.0f - a_body.frost / settings.frozen, 0.0f, 1.0f);
+			a_body.clock = (std::min)(last, a_body.clock + part * std::clamp(1.0f - a_body.frost / settings.frozen, 0.0f, 1.0f));
 			a_body.frost = std::clamp(a_body.frost + part * a_rate, 0.0f, most);
 		}
 	}
@@ -3439,7 +3774,7 @@ namespace
 			});
 			std::vector<std::pair<float, RE::FormID>> fresh;
 			for (const auto& [id, body] : bodies) {
-				if (body.loaded && body.person && !body.letGo && !Done(body) && std::ranges::find(list, id) == list.end()) {
+				if (body.loaded && body.person && !body.walks && !body.letGo && !Done(body) && std::ranges::find(list, id) == list.end()) {
 					fresh.emplace_back(body.clock, id);
 				}
 			}
@@ -3508,7 +3843,7 @@ namespace
 		// A skeleton for a tenth of the time it took to become one. Also counted while nobody is there
 		static bool Done(const Body& a_body)
 		{
-			const float away = a_body.loaded || a_body.frost > 0.0f ? 0.0f : (std::max)(0.0f, Now() - a_body.updated) * 24.0f;
+			const float away = a_body.loaded || a_body.frost > 0.0f || LastHour(true) < settings.skeleton ? 0.0f : (std::max)(0.0f, Now() - a_body.updated) * 24.0f;
 			return a_body.clock + away >= settings.skeleton * 1.1f;
 		}
 
@@ -3560,6 +3895,50 @@ namespace
 		}
 	}
 
+	// Raised from the dead by a spell, and not simply alive again
+	bool IsRaised(const RE::Actor* a_actor)
+	{
+		return a_actor->AsActorState()->GetLifeState() == RE::ACTOR_LIFE_STATE::kReanimate || a_actor->IsCommandedActor();
+	}
+
+	// It walks: nothing holds its joints, it has no frost, and its clock stands still
+	void Rise(RE::Actor* a_actor, Body& a_body)
+	{
+		const auto id = a_actor->GetFormID();
+		a_body.walks = true;
+		a_body.frost = 0.0f;
+		a_body.stiffness = 0.0f;
+		a_body.leaked = 0.0f;
+		frost.Clear(id);
+		stains.Clear(id);
+		a_body.stage = Stage::kLimp;
+		if (a_body.raised && a_actor->Is3DLoaded()) {
+			Apply(a_actor, a_body, false);
+		}
+		a_body.raised = false;
+		a_body.joints.clear();
+		a_body.shape = -1;
+		SKSE::log::info("[{:08X}] {}: raised, stays as it is at {:.1f} hours", id, a_actor->GetName(), a_body.clock);
+	}
+
+	// Once a second while it walks
+	void Walk(RE::Actor* a_actor, Body& a_body)
+	{
+		const bool first = !a_body.loaded || a_body.shape < 0;
+		a_body.loaded = true;
+		a_body.updated = Now();
+		a_body.person = people.Is(a_actor);
+		a_body.beast = a_body.person && people.IsBeast(a_actor);
+		if (!a_body.person) {
+			return;
+		}
+		people.Set(a_actor, a_body.clock, first, a_body.beast);
+		if (first) {
+			a_body.shape = people.ShapeAt(a_body.clock, a_body.beast);
+			people.Dress(a_actor, static_cast<People::Shape>(a_body.shape));
+		}
+	}
+
 	// Bodies the mod doesn't know yet, and known ones that live again
 	void Look()
 	{
@@ -3578,6 +3957,14 @@ namespace
 			const auto race = actor->GetRace() ? actor->GetRace()->GetFormID() : 0;
 			if (!actor->IsDead() || surroundings.Spared(actor.get())) {
 				if (known != bodies.end()) {
+					auto& body = known->second;
+					if (settings.raisedRot && !actor->IsDead() && !surroundings.Spared(actor.get()) && (body.walks || (people.Is(actor.get()) && body.clock >= settings.bloatStart && IsRaised(actor.get())))) {
+						if (!body.walks) {
+							Rise(actor.get(), body);
+						}
+						continue;
+					}
+					SKSE::log::info("[{:08X}] {}: alive again at {:.1f} hours, life state {}, commanded {}", id, actor->GetName(), body.clock, static_cast<int>(actor->AsActorState()->GetLifeState()), actor->IsCommandedActor());
 					Release(actor.get(), known->second);
 					stains.Clear(id);
 					bodies.erase(known);
@@ -3593,7 +3980,7 @@ namespace
 				// The same one may have come back to life while you were away, and died again before we saw it alive
 				const auto  high = actor->GetActorRuntimeData().currentProcess;
 				const float hour = high && high->high ? high->deathTime : -1.0f;
-				const bool  again = fresh && !known->second.loaded && known->second.clock > 1.0f && !(actor->formFlags & RE::Actor::RecordFlags::kStartsDead) &&
+				const bool  again = fresh && !known->second.walks && !known->second.loaded && known->second.clock > 1.0f && !(actor->formFlags & RE::Actor::RecordFlags::kStartsDead) &&
 				                   death->second > known->second.updated && hour >= death->second * 24.0f - 2.0f;
 				if (!again) {
 					continue;
@@ -3634,6 +4021,7 @@ namespace
 		people.Forget();
 		stains.Forget();
 		limbs.Forget();
+		pieces.Forget();
 	}
 
 	// The key only tells what the mod knows about a body. To move time on, wait
@@ -3715,7 +4103,7 @@ namespace
 		}
 		float next = 0.0f;
 		for (const float step : { settings.rigorFull, settings.bloatStart, (settings.bloatStart + settings.bloatFull) * 0.5f, settings.bloatFull, settings.rotStart, (settings.rotStart + settings.rotFull) * 0.5f, settings.rotFull, settings.draugr, settings.skeleton }) {
-			if (step > body.clock + 0.01f && (next == 0.0f || step < next)) {
+			if (step > body.clock + 0.01f && step <= LastHour(body.person) && (next == 0.0f || step < next)) {
 				next = step;
 			}
 		}
@@ -3745,8 +4133,22 @@ namespace
 			func(a_this, a_delta);
 			const std::scoped_lock guard{ lock };
 			bloodless.Update(a_delta);
+			orders.Update(a_delta);
 			static float painting = 0.0f;  // slowest in the last minute
 			const auto   paints = std::chrono::steady_clock::now();
+			static const bool cutter = GetModuleHandleA("Dismemberment.dll") != nullptr;
+			static float      sinceLook = 0.0f;
+			if (cutter && (sinceLook += a_delta) >= 0.25f) {
+				sinceLook = 0.0f;
+				std::vector<std::pair<RE::NiAVObject*, RE::TESObjectCELL*>> around;
+				for (const auto& [id, body] : bodies) {
+					const auto actor = body.loaded ? RE::TESForm::LookupByID<RE::Actor>(id) : nullptr;
+					if (actor && actor->Is3DLoaded()) {
+						around.emplace_back(actor->Get3D(false), actor->GetParentCell());
+					}
+				}
+				pieces.Look(around);
+			}
 			frost.Update(a_delta);
 			people.Update(a_delta);
 			painting = (std::max)(painting, std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - paints).count());
@@ -3787,7 +4189,21 @@ namespace
 					continue;
 				}
 				if (!actor->IsDead()) {
-					continue;  // the next look lets go of it
+					if (body.walks) {
+						if (ticks) {
+							Walk(actor, body);
+						}
+						if (body.shape > People::kOwn) {
+							People::HideFlesh(actor, true, body.shape == People::kDraugr || settings.skeletonHair);
+						}
+					}
+					continue;  // the next look lets go of it, or sees that it was raised
+				}
+				if (body.walks) {
+					body.walks = false;  // it fell again, and goes on from where it was
+					body.settle = 1.0f;
+					body.updated = Now();
+					SKSE::log::info("[{:08X}] {}: fell again, goes on at {:.1f} hours", id, actor->GetName(), body.clock);
 				}
 				if (actor->GetActorRuntimeData().criticalStage != RE::ACTOR_CRITICAL_STAGE::kNone) {
 					people.Clear(id);
@@ -4011,6 +4427,11 @@ namespace
 				keeper.Install();
 				static DeathWatcher watcher;
 				RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESDeathEvent>(&watcher);
+				SKSE::log::info("Limbs: Dismembering Framework {}, Flesh and Steel {}", GetModuleHandleA("DismemberingFramework.dll") ? "found" : "no", GetModuleHandleA("Dismemberment.dll") ? "found" : "no");
+				if (const auto calls = GetModuleHandleA("Dismemberment.dll") ? SKSE::GetModCallbackEventSource() : nullptr) {
+					static CutWatcher cuts;
+					calls->AddEventSink(&cuts);
+				}
 				SKSE::log::info("Ready");
 				if (!settings.details) {
 					spdlog::default_logger()->set_level(spdlog::level::warn);  // from here on only what goes wrong
@@ -4025,6 +4446,7 @@ namespace
 			[[fallthrough]];
 		case SKSE::MessagingInterface::kPreLoadGame:
 			bloodless.Forget();
+			orders.Forget();
 			Reset();
 			break;
 		default:
