@@ -284,6 +284,19 @@ namespace
 		return calendar ? calendar->GetCurrentGameTime() : 0.0f;
 	}
 
+	// Not the game's own IsDead: Knockout Extensions makes that say yes for people who are only knocked out, and they rotted
+	bool IsDead(const RE::Actor& a_actor)
+	{
+		switch (a_actor.AsActorState()->GetLifeState()) {
+		case RE::ACTOR_LIFE_STATE::kDying:
+		case RE::ACTOR_LIFE_STATE::kDead:
+		case RE::ACTOR_LIFE_STATE::kRecycle:
+			return true;
+		default:
+			return false;
+		}
+	}
+
 	const char* TypeName(const RE::hkpConstraintData* a_data)
 	{
 		static const auto ragdoll = REL::Relocation<std::uintptr_t>(RE::VTABLE_hkpRagdollConstraintData[0]).address();
@@ -2413,7 +2426,7 @@ namespace
 				if (raised != skin.raised) {
 					skin.raised = raised;
 					skin.taken = 0;
-					SKSE::log::info("[{:08X}] skin of {}, life state {}, dead {}", id, raised ? "a raised body" : "a body that is no longer raised", actor ? static_cast<int>(actor->AsActorState()->GetLifeState()) : -1, actor && actor->IsDead());
+					SKSE::log::info("[{:08X}] skin of {}, life state {}, dead {}", id, raised ? "a raised body" : "a body that is no longer raised", actor ? static_cast<int>(actor->AsActorState()->GetLifeState()) : -1, actor && IsDead(*actor));
 				}
 				const float step = a_delta * 0.3f;
 				skin.now += std::clamp(skin.amount - skin.now, -step, step);
@@ -3572,7 +3585,7 @@ namespace
 		for (const auto& handle : { pick->targetActor, pick->target, pick->grabPickRef }) {
 			const auto ref = handle.get();
 			const auto actor = ref ? ref->As<RE::Actor>() : nullptr;
-			if (actor && actor->IsDead()) {
+			if (actor && IsDead(*actor)) {
 				return actor;
 			}
 		}
@@ -4367,7 +4380,7 @@ namespace
 			for (const auto& handle : lists->highActorHandles) {
 				if (const auto other = handle.get()) {
 					++all;
-					dead += other->IsDead();
+					dead += IsDead(*other);
 				}
 			}
 		}
@@ -4460,10 +4473,10 @@ namespace
 			const auto id = actor->GetFormID();
 			const auto known = bodies.find(id);
 			const auto race = actor->GetRace() ? actor->GetRace()->GetFormID() : 0;
-			if (!actor->IsDead() || surroundings.Spared(actor.get())) {
+			if (!IsDead(*actor) || surroundings.Spared(actor.get())) {
 				if (known != bodies.end()) {
 					auto& body = known->second;
-					if (settings.raisedRot && !actor->IsDead() && !surroundings.Spared(actor.get()) && (body.walks || (people.Is(actor.get()) && body.clock >= settings.bloatStart && IsRaised(actor.get())))) {
+					if (settings.raisedRot && !IsDead(*actor) && !surroundings.Spared(actor.get()) && (body.walks || (people.Is(actor.get()) && body.clock >= settings.bloatStart && IsRaised(actor.get())))) {
 						if (!body.walks) {
 							Rise(actor.get(), body);
 						}
@@ -4473,7 +4486,7 @@ namespace
 					Release(actor.get(), known->second);
 					stains.Clear(id);
 					bodies.erase(known);
-				} else if (settings.raisedRot && !actor->IsDead() && !surroundings.Spared(actor.get()) && IsRaised(actor.get()) && people.Is(actor.get()) && !people.IsBeast(actor.get())) {
+				} else if (settings.raisedRot && !IsDead(*actor) && !surroundings.Spared(actor.get()) && IsRaised(actor.get()) && people.Is(actor.get()) && !people.IsBeast(actor.get())) {
 					// Raised while fresh, and UndeadFX has made it a dried body or a skeleton. It gets ours of the same kind instead
 					if (const auto shape = undeadFX.Worn(actor.get()); shape != People::kOwn) {
 						Body body;
@@ -4704,7 +4717,7 @@ namespace
 					stains.Clear(id);
 					continue;
 				}
-				if (!actor->IsDead()) {
+				if (!IsDead(*actor)) {
 					if (body.walks) {
 						if (ticks) {
 							Walk(actor, body);
