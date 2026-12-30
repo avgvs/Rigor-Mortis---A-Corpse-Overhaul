@@ -78,3 +78,12 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 
+
+
+==================== Dried and skeleton bodies of Khajiit and Argonians ====================
+
+The models and textures named LVX_DraugrBody, LVX_DraugrKhajiit, LVX_DraugrArgonian, LVX_DraugrBeast, LVX_SkeletonBody,
+LVX_SkeletonKhajiit, LVX_SkeletonArgonian and LVX_SkeletonBeast were adapted from:
+
+Undead FX by WDog367: https://www.nexusmods.com/skyrimspecialedition/mods/5197
+Beast Skeletons by Prometheus (Issgard): https://www.nexusmods.com/skyrim/mods/28957

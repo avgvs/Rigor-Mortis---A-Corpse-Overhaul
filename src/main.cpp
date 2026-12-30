@@ -1,4 +1,4 @@
-// Rigor Mortis - A Corpse Overhaul (first called Stages of Death). 1.1.0: bodies stiffen with time, freeze on snow and thaw somewhere warm.
+// Rigor Mortis - A Corpse Overhaul (first called Stages of Death). 1.2.0: bodies stiffen with time, freeze on snow and thaw somewhere warm.
 // A ragdoll's joints have a friction limit: the torque below which they do not turn. Raising it makes a body stiff in the
 // pose it lies in, and a hard enough pull still bends it. In rigor mortis, a joint bent far enough gets its own friction
 // back and stays loose. The game makes the joints anew each time a body loads, so only the state of each body is saved.
@@ -30,10 +30,11 @@
 #include <Windows.h>
 
 #include "Paint.h"
+#include "Tone.h"
 #include "Wounds.h"
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 1, 1, 0, 0 },
+	.Version = REL::Version{ 1, 2, 0, 0 },
 	.Name = "RigorMortis",
 	.Author = "A.V.G.V.S",
 	.RuntimeCompatibility = SKSE::VersionIndependence::AddressLibrary);
@@ -263,7 +264,7 @@ namespace
 		float settle = 1.0f;     // seconds until a body that just loaded has come to lie as it was
 		bool  loaded = false;
 		bool  person = false;  // one that rots by our own means
-		bool  beast = false;   // Argonian or Khajiit: never looks like a draugr
+		bool  beast = false;   // a beast we have no body for: only its own skin dries
 		int   shape = -1;      // the body it wears: own, draugr, skeleton. -1 = not looked at yet
 		bool  walks = false;   // raised from the dead. It keeps its look, and goes on rotting from there when it falls again
 		bool  letGo = false;   // was kept, and no longer is. Saved with the list of those
@@ -1758,6 +1759,54 @@ namespace
 			}
 		}
 
+		// Puts another picture of the same size and kind into a texture the game has loaded, before anything is drawn with it
+		static bool Repaint(const RE::NiPointer<RE::NiTexture>& a_texture, const Tone::Bytes& a_file)
+		{
+			const auto in = Tone::Read(a_file);
+			const auto device = RE::BSGraphics::Renderer::GetDevice();
+			const auto source = a_texture && *reinterpret_cast<std::uintptr_t*>(a_texture.get()) == REL::Relocation<std::uintptr_t>{ RE::VTABLE_NiSourceTexture[0] }.address() ? static_cast<RE::NiSourceTexture*>(a_texture.get()) : nullptr;
+			const auto data = source ? reinterpret_cast<Data*>(source->rendererTexture) : nullptr;
+			if (!device || !data || !data->texture || !data->resourceView || (in.kind != Tone::Kind::kBC1 && in.kind != Tone::Kind::kBC3)) {
+				return false;
+			}
+			const auto old = reinterpret_cast<REX::W32::ID3D11Texture2D*>(data->texture);
+			const auto oldView = reinterpret_cast<REX::W32::ID3D11ShaderResourceView*>(data->resourceView);
+			REX::W32::ID3D11Resource* seen = nullptr;
+			oldView->GetResource(&seen);
+			const bool same = reinterpret_cast<void*>(seen) == reinterpret_cast<void*>(old);
+			if (seen) {
+				seen->Release();
+			}
+			REX::W32::D3D11_TEXTURE2D_DESC desc{};
+			old->GetDesc(&desc);
+			if (!same || desc.width != in.width || desc.height != in.height || desc.mipLevels != in.levels || desc.arraySize != 1 || in.Offset(in.levels) > a_file.size()) {
+				return false;
+			}
+			desc.usage = REX::W32::D3D11_USAGE_IMMUTABLE;
+			desc.bindFlags = REX::W32::D3D11_BIND_SHADER_RESOURCE;
+			desc.cpuAccessFlags = {};
+			desc.miscFlags = {};
+			std::vector<REX::W32::D3D11_SUBRESOURCE_DATA> levels;
+			for (std::size_t i = 0; i < in.levels; ++i) {
+				const auto across = ((std::max)(std::size_t{ 1 }, in.width >> i) + 3) / 4;
+				levels.push_back({ a_file.data() + in.Offset(i), static_cast<std::uint32_t>(across * (in.kind == Tone::Kind::kBC1 ? 8 : 16)), 0 });
+			}
+			REX::W32::ID3D11Texture2D*          texture = nullptr;
+			REX::W32::ID3D11ShaderResourceView* view = nullptr;
+			if (device->CreateTexture2D(&desc, levels.data(), &texture) < 0 || !texture) {
+				return false;
+			}
+			if (device->CreateShaderResourceView(texture, nullptr, &view) < 0 || !view) {
+				texture->Release();
+				return false;
+			}
+			data->texture = reinterpret_cast<decltype(data->texture)>(texture);
+			data->resourceView = reinterpret_cast<decltype(data->resourceView)>(view);
+			oldView->Release();
+			old->Release();
+			return true;
+		}
+
 		State Get(RE::BSGeometry* a_geometry, Paint::Kind a_kind, int a_pattern, RE::NiPointer<RE::NiTexture>& a_texture)
 		{
 			const auto whole = Flesh::WholeOf(a_geometry);
@@ -2027,6 +2076,15 @@ namespace
 			kSkeleton
 		};
 
+		enum Kind : std::uint32_t
+		{
+			kMan,
+			kKhajiit,
+			kArgonian,
+			kKinds,
+			kOther = kKinds
+		};
+
 		void Load()
 		{
 			RE::BSShaderManager::GetTexture("textures\\effects\\LVX_Pale.dds", true, pale, false);
@@ -2040,11 +2098,21 @@ namespace
 			RE::BSShaderManager::GetTexture("textures\\effects\\LVX_DryColors.dds", true, leatherColors, false);
 			painter.Load(rotten);
 			const auto data = RE::TESDataHandler::GetSingleton();
-			dried = data->LookupForm<RE::TESObjectARMO>(0x800, "Rigor Mortis.esp");
-			bones = data->LookupForm<RE::TESObjectARMO>(0x801, "Rigor Mortis.esp");
+			for (std::uint32_t i = 0; i < kKinds; ++i) {
+				// Dried and bones: people at 800 and 801, Khajiit at 804 and 806, Argonians at 805 and 807
+				worn[i][0] = data->LookupForm<RE::TESObjectARMO>(i ? 0x803 + i : 0x800, "Rigor Mortis.esp");
+				worn[i][1] = data->LookupForm<RE::TESObjectARMO>(i ? 0x805 + i : 0x801, "Rigor Mortis.esp");
+			}
+			dried = worn[kMan][0];
+			bones = worn[kMan][1];
+			if (Has(kKhajiit) || Has(kArgonian)) {
+				MatchHeads();
+			}
+			khajiit = RE::TESForm::LookupByID<RE::TESRace>(0x13745);
+			argonian = RE::TESForm::LookupByID<RE::TESRace>(0x13740);
 			npc = RE::TESForm::LookupByID<RE::BGSKeyword>(0x13794);
 			beast = RE::TESForm::LookupByID<RE::BGSKeyword>(0xD61D1);
-			SKSE::log::info("People: textures {}, bodies {}", pale && rotten && paleColors && rottenColors && leather && leatherColors && bloated && bloatedColors ? "ready" : "missing", dried && bones ? "ready" : "missing. Is Rigor Mortis.esp on?");
+			SKSE::log::info("People: textures {}, bodies {}, for Khajiit {}, for Argonians {}", pale && rotten && paleColors && rottenColors && leather && leatherColors && bloated && bloatedColors ? "ready" : "missing", dried && bones ? "ready" : "missing. Is Rigor Mortis.esp on?", Has(kKhajiit) ? "ready" : "missing", Has(kArgonian) ? "ready" : "missing");
 		}
 
 		bool Is(RE::Actor* a_actor) const
@@ -2053,11 +2121,86 @@ namespace
 			return settings.people && race && npc && !a_actor->IsChild() && a_actor->HasKeyword(npc) && race->data.flags.any(RE::RACE_DATA::Flag::kFaceGenHead);
 		}
 
-		// A draugr is a dried out Nord. Argonians and Khajiit keep their own head, body and tail, and only their skin dries
-		bool IsBeast(RE::Actor* a_actor) const
+		// Reads a DDS picture of the game's, loose or from an archive. Its first bytes say how long it is
+		static Tone::Bytes File(const char* a_path)
+		{
+			constexpr std::uint32_t      head = 148;
+			Tone::Bytes                  out(head);
+			RE::BSResourceNiBinaryStream stream(a_path);
+			if (!stream.good() || !stream.read(reinterpret_cast<char*>(out.data()), head)) {
+				return {};
+			}
+			const auto in = Tone::Read(out);
+			const auto size = in.kind == Tone::Kind::kNone ? std::size_t{ 0 } : in.Offset(in.levels);
+			if (size <= head || size > (std::size_t{ 512 } << 20)) {
+				return {};
+			}
+			out.resize(size);
+			return stream.read(reinterpret_cast<char*>(out.data() + head), static_cast<std::uint32_t>(size - head)) ? out : Tone::Bytes{};
+		}
+
+		// The dried heads and tails of beasts have a picture of their own, made to go with the game's draugr. When another mod gives
+		// draugr other colours, which the bodies then have too, the heads get the same change
+		void MatchHeads()
+		{
+			constexpr std::array part{ 0.15f, 0.4f, 0.4f, 0.65f };  // the chest
+			constexpr Tone::Mean game{ 102.2f, 96.7f, 90.2f, 55.9f };  // of the game's own: colours, and shine from the second picture
+			const auto           color = Tone::Average(File("textures\\actors\\draugr\\Draugr.dds"), part);
+			const auto           shine = Tone::Average(File("textures\\actors\\draugr\\Draugr_n.dds"), part);
+			Tone::Mean           by{ 1.0f, 1.0f, 1.0f, 1.0f };
+			for (int i = 0; i < 4; ++i) {
+				if (const auto& from = i < 3 ? color : shine) {
+					by[i] = std::clamp((*from)[i] / game[i], 0.2f, 2.0f);
+				}
+			}
+			const auto change = [](const char* a_path, RE::NiPointer<RE::NiTexture>& a_texture, const Tone::Mean& a_by) {
+				if (std::ranges::all_of(a_by, [](float a_value) { return std::abs(a_value - 1.0f) < 0.04f; })) {
+					return "as it is";
+				}
+				RE::BSShaderManager::GetTexture(a_path, true, a_texture, false);
+				auto file = File(a_path);
+				return Tone::Scale(file, a_by) && Painter::Repaint(a_texture, file) ? "changed" : "NOT changed";
+			};
+			const auto first = change("textures\\actors\\draugr\\LVX_DraugrBeast.dds", heads[0], { by[0], by[1], by[2], 1.0f });
+			const auto second = change("textures\\actors\\draugr\\LVX_DraugrBeast_n.dds", heads[1], { 1.0f, 1.0f, 1.0f, by[3] });
+			SKSE::log::info("Dried heads of beasts: next to the game's, draugr here are {:.2f} {:.2f} {:.2f}, shine {:.2f}{}. Colours {}, shine {}", by[0], by[1], by[2], by[3], color ? "" : " (picture not understood)", first, second);
+		}
+
+		// A draugr is a dried out Nord. Khajiit and Argonians have dried bodies and skeletons of their own, with a head and a tail
+		Kind KindOf(RE::Actor* a_actor) const
 		{
 			const auto race = a_actor->GetRace();
-			return beast && ((race && race->HasKeyword(beast)) || a_actor->HasKeyword(beast));
+			if (!race || !beast || (!race->HasKeyword(beast) && !a_actor->HasKeyword(beast))) {
+				return kMan;
+			}
+			const auto known = [&](const RE::TESRace* a_race) { return !a_race ? kOther : a_race == khajiit ? kKhajiit : a_race == argonian ? kArgonian : kOther; };
+			auto       kind = known(race);
+			if (kind == kOther) {
+				kind = known(race->armorParentRace);  // vampires, and most races from mods
+			}
+			if (kind == kOther) {
+				const char* id = race->GetFormEditorID();
+				std::string name(id ? id : "");
+				std::ranges::transform(name, name.begin(), [](unsigned char a_char) { return static_cast<char>(std::tolower(a_char)); });
+				kind = name.contains("khajiit") ? kKhajiit : name.contains("argonian") ? kArgonian : kOther;
+			}
+			return kind != kOther && Has(kind) ? kind : kOther;
+		}
+
+		bool Has(Kind a_kind) const
+		{
+			return a_kind < kKinds && worn[a_kind][0] && worn[a_kind][1];
+		}
+
+		// A beast we have no body for keeps its own head, body and tail, and only its skin dries
+		bool IsBeast(RE::Actor* a_actor) const
+		{
+			return KindOf(a_actor) == kOther;
+		}
+
+		bool IsOurs(const RE::TESBoundObject* a_object) const
+		{
+			return std::ranges::any_of(worn, [&](const auto& a_pair) { return a_object && (a_object == a_pair[0] || a_object == a_pair[1]); });
 		}
 
 		Shape ShapeAt(float a_clock, bool a_beast) const
@@ -2324,9 +2467,21 @@ namespace
 				if (!actor || !manager || !dried || !bones) {
 					return;
 				}
-				const auto counts = actor->GetInventoryCounts([&](RE::TESBoundObject& a_object) { return &a_object == dried || &a_object == bones; });
-				const auto wanted = a_shape == kDraugr ? dried : a_shape == kSkeleton ? bones : nullptr;
-				for (const auto body : { dried, bones }) {
+				const auto counts = actor->GetInventoryCounts([&](RE::TESBoundObject& a_object) { return IsOurs(&a_object); });
+				const auto kind = KindOf(actor);
+				const auto wanted = a_shape == kOwn ? nullptr : worn[kind == kOther ? kMan : kind][a_shape == kSkeleton ? 1 : 0];
+				std::vector<RE::TESObjectARMO*> all;  // what goes comes first: only one of them can be worn
+				for (const auto& pair : worn) {
+					for (const auto body : pair) {
+						if (body && body != wanted) {
+							all.push_back(body);
+						}
+					}
+				}
+				if (wanted) {
+					all.push_back(wanted);
+				}
+				for (const auto body : all) {
 					const auto it = counts.find(body);
 					const auto count = it != counts.end() ? it->second : 0;
 					if (body != wanted) {
@@ -2350,7 +2505,7 @@ namespace
 					}
 					if (!actor->GetWornArmor(body->GetFormID())) {
 						manager->EquipObject(actor, body, nullptr, 1, nullptr, false, true, false, true);
-						SKSE::log::info("[{:08X}] {} now has the body of a {}: {}", actor->GetFormID(), actor->GetName(), a_shape == kDraugr ? "draugr" : "skeleton",
+						SKSE::log::info("[{:08X}] {} now has the body of a {}{}: {}", actor->GetFormID(), actor->GetName(), kind == kKhajiit ? "Khajiit " : kind == kArgonian ? "Argonian " : "", a_shape == kDraugr ? "draugr" : "skeleton",
 							actor->GetWornArmor(body->GetFormID()) ? "worn" : "NOT worn");
 					}
 				}
@@ -2473,6 +2628,10 @@ namespace
 		RE::NiPointer<RE::NiTexture>         leatherColors;
 		RE::TESObjectARMO*                   dried = nullptr;
 		RE::TESObjectARMO*                   bones = nullptr;
+		RE::TESObjectARMO*                   worn[kKinds][2]{};  // by kind: dried, bones
+		RE::NiPointer<RE::NiTexture>         heads[2];           // kept, or the game would load them anew without our change
+		RE::TESRace*                         khajiit = nullptr;
+		RE::TESRace*                         argonian = nullptr;
 		RE::BGSKeyword*                      npc = nullptr;
 		RE::BGSKeyword*                      beast = nullptr;
 		std::unordered_map<RE::FormID, Skin> skins;
