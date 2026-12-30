@@ -297,6 +297,16 @@ namespace REL
 			}
 			_filePath = _filename;
 			if (!moduleHandle) {
+				// Named by SKSE_RUNTIME, or renamed: the running program is the game
+				std::wstring path(32768, L'\0');
+				path.resize(REX::W32::GetModuleFileNameW(nullptr, path.data(), static_cast<std::uint32_t>(path.size())));
+				if (!path.empty()) {
+					moduleHandle = REX::W32::GetModuleHandleW(nullptr);
+					_filename = std::filesystem::path(path).filename().wstring();
+					_filePath = path;
+				}
+			}
+			if (!moduleHandle) {
 				stl::report_and_fail(
 						std::format(
 								"Failed to obtain module handle for: \"{0}\".\n"

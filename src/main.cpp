@@ -1,4 +1,4 @@
-// Rigor Mortis - A Corpse Overhaul (first called Stages of Death). 1.0.0: bodies stiffen with time, freeze on snow and thaw somewhere warm.
+// Rigor Mortis - A Corpse Overhaul (first called Stages of Death). 1.0.1: bodies stiffen with time, freeze on snow and thaw somewhere warm.
 // A ragdoll's joints have a friction limit: the torque below which they do not turn. Raising it makes a body stiff in the
 // pose it lies in, and a hard enough pull still bends it. In rigor mortis, a joint bent far enough gets its own friction
 // back and stays loose. The game makes the joints anew each time a body loads, so only the state of each body is saved.
@@ -32,7 +32,7 @@
 #include "Wounds.h"
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 1, 0, 0, 0 },
+	.Version = REL::Version{ 1, 0, 1, 0 },
 	.Name = "RigorMortis",
 	.Author = "A.V.G.V.S",
 	.RuntimeCompatibility = SKSE::VersionIndependence::AddressLibrary);
