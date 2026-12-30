@@ -45,3 +45,7 @@ The project was first called Stages of Death, and some names in the code still s
 ## Credits
 
 A.V.G.V.S (author), Claude (code), CommonLibSSE NG and spdlog (MIT). License: MIT.
+
+The dried bodies and skeletons of Khajiit and Argonians in the download were adapted from these mods. The MIT license doesn't cover them:
+- [Undead FX](https://www.nexusmods.com/skyrimspecialedition/mods/5197) by WDog367
+- [Beast Skeletons](https://www.nexusmods.com/skyrim/mods/28957) by Prometheus (Issgard)
