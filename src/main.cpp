@@ -75,6 +75,7 @@ namespace
 		float woundChance = 0.55f;
 		float maggots = 1.0f;
 		float flies = 1.0f;
+		float flyVolume = 1.0f;
 		float testHoles = -1.0f;  // only for tests: 0 to 3, the same for everyone
 		float lightFrost = 2.0f;
 		float frozen = 6.0f;
@@ -103,7 +104,6 @@ namespace
 		float brightness = 0.65f;
 		float tiles = 3.0f;
 		float fade = 3.0f;
-		bool  lit = true;
 
 		// Bodies the game may not clear away. Experimental
 		bool  keep = false;
@@ -177,6 +177,7 @@ namespace
 		number("People", "fWoundChance", settings.woundChance);
 		number("People", "fMaggots", settings.maggots);
 		number("People", "fFlies", settings.flies);
+		number("People", "fFlyVolume", settings.flyVolume);
 		number("Test", "iHoles", settings.testHoles);
 		number("People", "fSwelling", settings.swell);
 		number("Times", "fLightFrost", settings.lightFrost);
@@ -203,7 +204,6 @@ namespace
 		number("Look", "fFrostBrightness", settings.brightness);
 		number("Look", "fFrostTiles", settings.tiles);
 		number("Look", "fFrostFadeIn", settings.fade);
-		flag("Look", "bFrostLit", settings.lit);
 		// Each stage has to come after the one before
 		settings.rigorFull = (std::max)(settings.rigorFull, settings.rigorStart + 0.1f);
 		settings.rigorEnd = (std::max)(settings.rigorEnd, settings.rigorFull + 0.1f);
@@ -604,7 +604,7 @@ namespace
 			coat.rim = frozen ? 1.0f : 0.4f;
 			paint.edgeExponent = 2.0f;
 			paint.uScale = paint.vScale = settings.tiles;
-			paint.lighting = settings.lit;
+			paint.lighting = false;  // never true: the shader then takes how much it is lit from numbers the game does not set for a layer, and it flashes white
 			coat.amount = amount;
 			coat.age = a_atOnce ? settings.fade : 0.0f;
 			coat.from = coat.now;
@@ -1927,15 +1927,18 @@ namespace
 				it = all.try_emplace(id).first;
 			}
 			auto& swarm = it->second;
+			if (swarm.leaving > 0.0f) {
+				return;  // they can come back once they are gone
+			}
+			if (a_count <= 0) {
+				Leave(id);
+				return;
+			}
 			if (swarm.count != a_count) {
 				SKSE::log::info("[{:08X}] {}: {} flies", id, a_actor->GetName(), a_count);
 			}
 			swarm.count = (std::min)(a_count, kMost);
 			swarm.body = a_actor->CreateRefHandle();
-			if (a_count <= 0) {
-				Clear(id);
-				return;
-			}
 			if (swarm.waiting || missing || (swarm.model && swarm.model->parent)) {
 				return;
 			}
@@ -1949,9 +1952,37 @@ namespace
 			});
 		}
 
+		// They scatter, and are gone after a moment
+		void Leave(RE::FormID a_id)
+		{
+			const auto it = all.find(a_id);
+			if (it == all.end() || it->second.leaving > 0.0f) {
+				return;
+			}
+			auto& swarm = it->second;
+			if (!swarm.model || !swarm.model->parent || swarm.model->GetAppCulled()) {
+				Clear(a_id);
+				return;
+			}
+			SKSE::log::info("[{:08X}] the flies leave", a_id);
+			swarm.leaving = kLeave;
+			Hush(swarm, 1500);
+			for (auto& fly : swarm.flies) {
+				const float angle = Roll(0.0f, 6.28f);
+				fly.goal = Unit({ std::cos(angle), std::sin(angle), Roll(0.35f, 1.4f) }, { 0.0f, 0.0f, 1.0f }) * Roll(150.0f, 260.0f);  // how fast, and where to
+				fly.wait = Roll(0.0f, 0.5f);  // not all at once
+				fly.bone = nullptr;
+				if (fly.sits) {
+					fly.sits = false;
+					fly.way = fly.up * 60.0f;
+				}
+			}
+		}
+
 		void Clear(RE::FormID a_id)
 		{
 			if (const auto it = all.find(a_id); it != all.end()) {
+				Hush(it->second, 200);
 				Detach(it->second.model);
 				all.erase(it);
 			}
@@ -1960,6 +1991,7 @@ namespace
 		void Forget()
 		{
 			for (auto& [id, swarm] : all) {
+				Hush(swarm, 50);
 				Detach(swarm.model);
 			}
 			all.clear();
@@ -1972,10 +2004,36 @@ namespace
 				return;
 			}
 			const auto player = RE::PlayerCharacter::GetSingleton();
+			std::vector<RE::FormID> gone;
 			for (auto& [id, swarm] : all) {
 				const auto ref = swarm.body.get();
 				const auto body = ref ? ref->Get3D() : nullptr;
 				const auto root = swarm.model ? swarm.model->AsNode() : nullptr;
+				if (swarm.leaving > 0.0f) {
+					swarm.leaving -= delta;
+					if (swarm.leaving <= 0.0f || !root || !root->parent) {
+						gone.push_back(id);
+						continue;
+					}
+					const float size = std::clamp(swarm.leaving / 0.8f, 0.001f, 1.0f);  // smaller at the end, or they would vanish in the air
+					for (int i = 0; i < swarm.count; ++i) {
+						auto& fly = swarm.flies[i];
+						fly.flap = !fly.flap;
+						fly.wait -= delta;
+						if (fly.wait <= 0.0f) {
+							fly.way += (fly.goal + RE::NiPoint3{ Roll(-90.0f, 90.0f), Roll(-90.0f, 90.0f), Roll(-60.0f, 60.0f) } - fly.way) * (1.0f - std::exp(-5.0f * delta));
+						}
+						fly.at += fly.way * delta;
+						if (swarm.bones[i]) {
+							Place(*swarm.bones[i], fly, swarm.origin);
+							swarm.bones[i]->local.scale = fly.size * size;
+						}
+					}
+					RE::NiUpdateData update{};
+					update.flags = RE::NiUpdateData::Flag::kDirty;
+					root->Update(update);
+					continue;
+				}
 				if (!body || !root || !root->parent) {
 					continue;
 				}
@@ -1983,8 +2041,10 @@ namespace
 				const bool hidden = Far(center) > kSeen;
 				root->SetAppCulled(hidden);
 				if (hidden) {
+					Hush(swarm, 200);
 					continue;
 				}
+				Buzz(swarm, center, delta);
 				// They are off as soon as someone comes close
 				const bool close = player && player->GetPosition().GetDistance(center) < 110.0f;
 				const bool scared = close && !swarm.close;
@@ -2003,10 +2063,15 @@ namespace
 				update.flags = RE::NiUpdateData::Flag::kDirty;
 				root->Update(update);
 			}
+			for (const auto id : gone) {
+				Clear(id);
+			}
 		}
 
 	private:
 		static constexpr float kSeen = 1500.0f;  // about 20 meters
+		static constexpr float kHeard = 850.0f;
+		static constexpr float kLeave = 2.6f;    // seconds
 
 		struct Fly
 		{
@@ -2034,7 +2099,60 @@ namespace
 			int                             count = 0;
 			bool                            waiting = false;
 			bool                            close = false;
+			float                           leaving = 0.0f;  // seconds until they are gone
+			RE::BSSoundHandle               sound;
+			bool                            buzzes = false;
+			float                           heard = -1.0f;  // seconds it has been buzzing, until that went to the log
 		};
+
+		static void Hush(Swarm& a_swarm, std::uint16_t a_time)
+		{
+			if (a_swarm.buzzes) {
+				a_swarm.buzzes = false;
+				a_swarm.sound.FadeOutAndRelease(a_time);
+				a_swarm.sound = {};
+			}
+		}
+
+		// Only near you, and only a few bodies at once
+		void Buzz(Swarm& a_swarm, const RE::NiPoint3& a_center, float a_delta)
+		{
+			const float away = Far(a_center);
+			if (a_swarm.buzzes) {
+				if (away > kHeard * 1.2f) {
+					Hush(a_swarm, 500);
+				} else {
+					a_swarm.sound.SetPosition(a_center);
+					if (a_swarm.heard >= 0.0f && (a_swarm.heard += a_delta) > 2.0f) {
+						a_swarm.heard = -1.0f;
+						SKSE::log::info("Buzz: after 2 seconds playing {}, {} ms long, {:.0f} units away", a_swarm.sound.IsPlaying(), a_swarm.sound.GetDuration(), away);
+					}
+				}
+				return;
+			}
+			if (away > kHeard || settings.flyVolume <= 0.0f || std::ranges::count_if(all, [](const auto& a_entry) { return a_entry.second.buzzes; }) >= 3) {
+				return;
+			}
+			const auto now = std::chrono::steady_clock::now();
+			if (now - tried < 1s) {
+				return;
+			}
+			tried = now;
+			const auto data = RE::TESDataHandler::GetSingleton();
+			const auto audio = RE::BSAudioManager::GetSingleton();
+			const auto form = data ? data->LookupForm<RE::BGSSoundDescriptorForm>(0x817, "Rigor Mortis.esp") : nullptr;
+			const bool good = form && audio && audio->BuildSoundDataFromDescriptor(a_swarm.sound, form) && a_swarm.sound.IsValid();
+			if (good) {
+				a_swarm.sound.SetPosition(a_center);
+				a_swarm.sound.SetVolume(std::clamp(settings.flyVolume * (a_swarm.count < 10 ? 0.6f : 1.0f), 0.0f, 1.0f));
+				a_swarm.buzzes = a_swarm.sound.Play();
+				a_swarm.heard = 0.0f;
+			}
+			if (!told) {
+				told = true;
+				SKSE::log::info("Buzz: form {}, sound {}, plays {}", form != nullptr, good, a_swarm.buzzes);
+			}
+		}
 
 		static float Far(const RE::NiPoint3& a_place)
 		{
@@ -2188,6 +2306,8 @@ namespace
 		RE::NiPointer<RE::NiNode>             original;
 		std::unordered_map<RE::FormID, Swarm> all;
 		std::minstd_rand                      random{ 5 };
+		std::chrono::steady_clock::time_point tried;
+		bool                                  told = false;
 		bool                                  missing = false;
 	} flies;
 
@@ -2782,7 +2902,7 @@ namespace
 			const auto& shift = Flesh::kShifts[Flesh::PatternOf(skin.body)];
 			paint.uOffset = rots ? shift[0] : 0.0f;
 			paint.vOffset = rots ? shift[1] : 0.0f;
-			paint.lighting = true;
+			paint.lighting = false;  // or it flashes, see the frost
 			skin.amount = amount;
 			if (a_atOnce) {
 				skin.now = amount;
@@ -4855,7 +4975,7 @@ namespace
 		a_body.leaked = 0.0f;
 		frost.Clear(id);
 		stains.Clear(id);
-		flies.Clear(id);
+		flies.Leave(id);
 		a_body.stage = Stage::kLimp;
 		if (a_body.raised && a_actor->Is3DLoaded()) {
 			Apply(a_actor, a_body, false);
