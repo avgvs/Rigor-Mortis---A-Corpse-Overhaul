@@ -1,4 +1,4 @@
-// Rigor Mortis - A Corpse Overhaul (first called Stages of Death). 1.5.0: bodies stiffen with time, freeze on snow and thaw somewhere warm.
+// Rigor Mortis - A Corpse Overhaul (first called Stages of Death). 1.5.1: bodies stiffen with time, freeze on snow and thaw somewhere warm.
 // A ragdoll's joints have a friction limit: the torque below which they do not turn. Raising it makes a body stiff in the
 // pose it lies in, and a hard enough pull still bends it. In rigor mortis, a joint bent far enough gets its own friction
 // back and stays loose. The game makes the joints anew each time a body loads, so only the state of each body is saved.
@@ -35,7 +35,7 @@
 #include "Wounds.h"
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 1, 5, 0, 0 },
+	.Version = REL::Version{ 1, 5, 1, 0 },
 	.Name = "RigorMortis",
 	.Author = "A.V.G.V.S",
 	.RuntimeCompatibility = SKSE::VersionIndependence::AddressLibrary);
@@ -100,7 +100,6 @@ namespace
 		float brightness = 0.65f;
 		float tiles = 3.0f;
 		float fade = 3.0f;
-		bool  lit = true;
 
 		// Bodies the game may not clear away. Experimental
 		bool  keep = false;
@@ -198,7 +197,6 @@ namespace
 		number("Look", "fFrostBrightness", settings.brightness);
 		number("Look", "fFrostTiles", settings.tiles);
 		number("Look", "fFrostFadeIn", settings.fade);
-		flag("Look", "bFrostLit", settings.lit);
 		// Each stage has to come after the one before
 		settings.rigorFull = (std::max)(settings.rigorFull, settings.rigorStart + 0.1f);
 		settings.rigorEnd = (std::max)(settings.rigorEnd, settings.rigorFull + 0.1f);
@@ -599,7 +597,7 @@ namespace
 			coat.rim = frozen ? 1.0f : 0.4f;
 			paint.edgeExponent = 2.0f;
 			paint.uScale = paint.vScale = settings.tiles;
-			paint.lighting = settings.lit;
+			paint.lighting = false;  // never true: the shader then takes how much it is lit from numbers the game does not set for a layer, and it flashes white
 			coat.amount = amount;
 			coat.age = a_atOnce ? settings.fade : 0.0f;
 			coat.from = coat.now;
@@ -2373,7 +2371,7 @@ namespace
 			const auto& shift = Flesh::kShifts[Flesh::PatternOf(skin.body)];
 			paint.uOffset = rots ? shift[0] : 0.0f;
 			paint.vOffset = rots ? shift[1] : 0.0f;
-			paint.lighting = true;
+			paint.lighting = false;  // or it flashes, see the frost
 			skin.amount = amount;
 			if (a_atOnce) {
 				skin.now = amount;
