@@ -1,4 +1,4 @@
-// Rigor Mortis - A Corpse Overhaul (first called Stages of Death). 1.6.0: bodies stiffen with time, freeze on snow and thaw somewhere warm.
+// Rigor Mortis - A Corpse Overhaul (first called Stages of Death). 1.7.0: bodies stiffen with time, freeze on snow and thaw somewhere warm.
 // A ragdoll's joints have a friction limit: the torque below which they do not turn. Raising it makes a body stiff in the
 // pose it lies in, and a hard enough pull still bends it. In rigor mortis, a joint bent far enough gets its own friction
 // back and stays loose. The game makes the joints anew each time a body loads, so only the state of each body is saved.
@@ -30,6 +30,7 @@
 
 #include <Windows.h>
 
+#include "Crows.h"
 #include "Light.h"
 #include "Paint.h"
 #include "Tone.h"
@@ -37,7 +38,7 @@
 #include "Wounds.h"
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 1, 6, 0, 0 },
+	.Version = REL::Version{ 1, 7, 0, 0 },
 	.Name = "RigorMortis",
 	.Author = "A.V.G.V.S",
 	.RuntimeCompatibility = SKSE::VersionIndependence::AddressLibrary);
@@ -77,6 +78,8 @@ namespace
 		float maggots = 1.0f;
 		float flies = 1.0f;
 		float flyVolume = 1.0f;
+		float crows = 1.0f;
+		float crowVolume = 1.0f;
 		float testHoles = -1.0f;  // only for tests: 0 to 3, the same for everyone
 		float lightFrost = 2.0f;
 		float frozen = 6.0f;
@@ -181,6 +184,8 @@ namespace
 		number("People", "fMaggots", settings.maggots);
 		number("People", "fFlies", settings.flies);
 		number("People", "fFlyVolume", settings.flyVolume);
+		number("Crows", "fCrows", settings.crows);
+		number("Crows", "fCrowVolume", settings.crowVolume);
 		number("Test", "iHoles", settings.testHoles);
 		number("People", "fSwelling", settings.swell);
 		number("Times", "fLightFrost", settings.lightFrost);
@@ -2371,6 +2376,890 @@ namespace
 		bool                                  told = false;
 		bool                                  missing = false;
 	} flies;
+
+	// ---------- Crows ----------
+	// They circle above the dead. Bodies that lie close together share one flock. How they fly is in Crows.h. Never saved
+	class Murder
+	{
+	public:
+		static constexpr int kMost = 8;
+		bool                 fresh = false;  // for the test key: they fly in, as they would for one that just died
+
+		// Called every second for each body that they want. a_there: they were here before you came
+		// a_food: some of them come down to it
+		void Want(RE::Actor* a_actor, bool a_there, bool a_food, bool a_person)
+		{
+			const auto model = a_actor->Get3D(false);
+			if (!model || missing) {
+				return;
+			}
+			const auto id = a_actor->GetFormID();
+			const auto center = model->worldBound.center;
+			auto       it = std::ranges::find_if(all, [&](const auto& a_flock) { return !a_flock->leaves && a_flock->bodies.contains(id); });
+			if (it == all.end()) {
+				it = std::ranges::find_if(all, [&](const auto& a_flock) { return !a_flock->leaves && a_flock->middle.GetDistance(center) < 2500.0f; });
+			}
+			if (it == all.end()) {
+				if (all.size() >= 4) {
+					return;
+				}
+				auto flock = std::make_unique<Flock>(id ^ static_cast<RE::FormID>(std::chrono::steady_clock::now().time_since_epoch().count() >> 10));  // another flock each time
+				flock->middle = center;
+				flock->there = a_there;
+				all.push_back(std::move(flock));
+				it = std::prev(all.end());
+			}
+			auto& flock = **it;
+			flock.bodies[id] = { a_actor->CreateRefHandle(), time };
+			if (a_food) {
+				flock.food[id] = time;
+			}
+			if (flock.known.insert(id).second) {
+				static constexpr int some[]{ 1, 2, 2, 3, 3, 3, 4, 4, 5, 6 };
+				const float          roll = flock.mind.Roll(0.0f, 0.999f);
+				const float          size = model->worldBound.radius;
+				flock.most = (std::max)(flock.most, size > 150.0f ? 4 + static_cast<int>(roll * 5.0f) : size < 70.0f && !a_person ? 1 + static_cast<int>(roll * 3.0f) : some[static_cast<int>(roll * 10.0f)]);
+			}
+			const int count = (std::min)(kMost, flock.most + static_cast<int>(flock.bodies.size()) - 1);
+			flock.there = a_there && !flock.model && !fresh;  // those that join later fly in
+			if (count > flock.count) {
+				SKSE::log::info("[{:08X}] {}: {} crows, {}, {} bodies", id, a_actor->GetName(), count, flock.there ? "already there" : "on their way", flock.bodies.size());
+				for (; flock.count < count; ++flock.count) {
+					flock.mind.Start(flock.birds[flock.count], flock.there);
+				}
+			}
+			if (!flock.model && !flock.waiting) {
+				Ask(flock);
+			}
+		}
+
+		void Update(float a_delta)
+		{
+			const float delta = std::clamp(a_delta, 0.0f, 0.1f);
+			if (delta <= 0.0f) {
+				return;
+			}
+			time += delta;
+			for (auto it = all.begin(); it != all.end();) {
+				if (Fly(**it, delta)) {
+					++it;
+				} else {
+					Detach((*it)->model);
+					Detach((*it)->ground);
+					it = all.erase(it);
+				}
+			}
+		}
+
+		void Forget()
+		{
+			for (const auto& flock : all) {
+				Detach(flock->model);
+				Detach(flock->ground);
+			}
+			all.clear();
+		}
+
+	private:
+		struct Flock
+		{
+			explicit Flock(RE::FormID a_seed) : mind(a_seed), serial(++last) {}
+
+			Crows::Flock                                                    mind;
+			std::uint32_t                                                   serial;
+			std::array<Crows::Bird, kMost>                                  birds;
+			std::array<float, kMost>                                        floors{ -1e6f, -1e6f, -1e6f, -1e6f, -1e6f, -1e6f, -1e6f, -1e6f };  // the lowest they may fly
+			std::array<std::array<RE::NiAVObject*, 5>, kMost>               bones{};   // body, right arm and hand, left arm and hand
+			std::unordered_map<RE::FormID, std::pair<RE::ActorHandle, float>> bodies;  // and when each was last wanted
+			RE::NiPointer<RE::NiAVObject>                                   model;
+			RE::FormID                                                      host = 0;  // the body whose place in the world the model hangs in
+			RE::NiPoint3                                                    middle;
+			RE::NiPoint3                                                    origin;  // where the model is
+			int                                                             count = 0;
+			int                                                             most = 0;
+			std::unordered_set<RE::FormID>                                  known;  // bodies that have added to that
+			float                                                           share = mind.Roll(0.35f, 0.75f);  // of them that eat at the same time
+			float                                                           look = 0.0f;
+			float                                                           quiet = 4.0f;  // seconds until the next one calls
+			int                                                             caller = -1;
+			int                                                             looker = 0;
+			RE::BSSoundHandle                                               sound;
+			bool                                                            there = false;
+			bool                                                            waiting = false;
+			bool                                                            leaves = false;
+
+			// Those on the ground
+			struct Guest
+			{
+				enum State
+				{
+					kFlies,
+					kComes,
+					kStands
+				};
+				State         state = kFlies;
+				Crows::Walker walker;
+				RE::FormID    eats = 0;
+				RE::NiPoint3  meal;  // where the body was when it came
+				float         alarm = -1.0f;  // seconds until it flies up too
+			};
+			std::array<Guest, kMost>                                        guests;
+			std::unordered_map<RE::FormID, float>                           food;  // bodies it can eat from, and when that was last so
+			std::array<std::array<RE::NiAVObject*, 4>, kMost>               stands{};  // the other model: feet, body, neck, head
+			RE::NiPointer<RE::NiAVObject>                                   ground;
+			int                                                             calls = -1;  // this one calls next
+			RE::FormID                                                      told = 0;    // only for the log
+			float                                                           rest = 7.0f;  // seconds until the next one tries
+
+			static inline std::uint32_t last = 0;
+		};
+
+		static RE::Actor* Loaded(const std::pair<RE::ActorHandle, float>& a_body)
+		{
+			const auto actor = a_body.first.get();
+			return actor && actor->Is3DLoaded() ? actor.get() : nullptr;
+		}
+
+		static void Detach(const RE::NiPointer<RE::NiAVObject>& a_model)
+		{
+			if (a_model) {
+				SKSE::GetTaskInterface()->AddTask([a_model] {
+					if (a_model->parent) {
+						a_model->parent->DetachChild(a_model.get());
+					}
+				});
+			}
+		}
+
+		// False once there is nothing left of it
+		bool Fly(Flock& a_flock, float a_delta)
+		{
+			const auto host = a_flock.bodies.find(a_flock.host);
+			const auto held = host != a_flock.bodies.end() ? Loaded(host->second) : nullptr;
+			if (a_flock.model && !held) {
+				// That part of the world is gone. They go on above another body, if there is one
+				Detach(a_flock.model);
+				Detach(a_flock.ground);
+				a_flock.model = a_flock.ground = nullptr;
+				a_flock.bones = {};
+				a_flock.stands = {};
+				a_flock.guests = {};
+			}
+			std::erase_if(a_flock.bodies, [&](const auto& a_entry) { return a_entry.first != a_flock.host && time - a_entry.second.second > 4.0f; });
+			if (!a_flock.leaves && std::ranges::all_of(a_flock.bodies, [&](const auto& a_entry) { return time - a_entry.second.second > 4.0f; })) {
+				a_flock.leaves = true;
+				SKSE::log::info("[{:08X}] the crows leave", a_flock.host);
+				a_flock.quiet = (std::min)(a_flock.quiet, 0.6f);
+				for (int i = 0; i < a_flock.count; ++i) {
+					a_flock.birds[i].wait = a_flock.birds[i].seen > 0.0f ? a_flock.mind.Roll(0.0f, 4.0f) : a_flock.birds[i].wait;  // not all at once
+				}
+			}
+			const auto root = a_flock.model ? a_flock.model->AsNode() : nullptr;
+			if (!root) {
+				if (a_flock.leaves) {
+					return false;
+				}
+				if (!a_flock.waiting && std::ranges::any_of(a_flock.bodies, [](const auto& a_entry) { return Loaded(a_entry.second) != nullptr; })) {
+					Ask(a_flock);
+				}
+				return true;
+			}
+			if (const auto body = held && std::ranges::all_of(a_flock.guests, [](const auto& a_guest) { return a_guest.state == Flock::Guest::kFlies; }) ? held->Get3D(false) : nullptr) {  // those on the ground would slide
+				a_flock.middle += (body->worldBound.center - a_flock.middle) * (1.0f - std::exp(-0.3f * a_delta));
+			}
+			const bool looks = (a_flock.look += a_delta) >= 0.25f / static_cast<float>((std::max)(1, a_flock.count));
+			if (looks) {
+				a_flock.look = 0.0f;
+				a_flock.looker = (a_flock.looker + 1) % (std::max)(1, a_flock.count);  // one after the other, as it takes some time
+			}
+			Visit(a_flock, a_delta);
+			bool any = false;
+			for (int i = 0; i < kMost; ++i) {
+				auto& guest = a_flock.guests[i];
+				if (guest.state == Flock::Guest::kStands) {
+					any = true;
+					continue;
+				}
+				if (i >= a_flock.count) {
+					if (a_flock.bones[i][0]) {
+						a_flock.bones[i][0]->local.scale = 0.001f;
+					}
+					continue;
+				}
+				auto& bird = a_flock.birds[i];
+				if (looks && i == a_flock.looker) {
+					Look(a_flock, i);
+				}
+				bool here = true;
+				if (guest.state == Flock::Guest::kComes) {
+					if (const int done = a_flock.mind.Settle(bird, a_delta, a_flock.floors[i])) {
+						guest.state = done > 0 ? Flock::Guest::kStands : Flock::Guest::kFlies;
+						if (done > 0) {
+							a_flock.mind.Land(guest.walker, bird.spot, bird.face, bird.food);
+							SKSE::log::info("[{:08X}] crow {} is on the ground, after {:.1f} s", guest.eats, i, bird.down);
+						} else {
+							a_flock.rest = 10.0f;
+							SKSE::log::info("[{:08X}] crow {} didn't get down", guest.eats, i);
+						}
+					}
+				} else {
+					here = a_flock.mind.Move(bird, a_delta, a_flock.leaves, a_flock.floors[i]);
+				}
+				any = any || here;
+				Pose(a_flock, i, here);
+			}
+			RE::NiUpdateData update{};
+			update.flags = RE::NiUpdateData::Flag::kDirty;
+			root->Update(update);
+			if (a_flock.ground) {
+				// Its model has many feathers, so it is only there while one of them needs it
+				const bool stands = std::ranges::any_of(a_flock.guests, [](const auto& a_guest) { return a_guest.state == Flock::Guest::kStands; });
+				if (a_flock.ground->GetAppCulled() == stands) {
+					a_flock.ground->SetAppCulled(!stands);
+				}
+				if (stands) {
+					a_flock.ground->Update(update);
+				}
+			}
+			Call(a_flock, a_delta, looks);
+			return any;
+		}
+
+		static bool PutAt(Flock& a_flock)
+		{
+			using func_t = bool (*)(RE::BSSoundHandle*, float, float, float);  // see Flies
+			static REL::Relocation<func_t> func{ RELOCATION_ID(66370, 67631) };
+			const auto&                    at = a_flock.birds[a_flock.caller].at;
+			return func(&a_flock.sound, a_flock.middle.x + at.x, a_flock.middle.y + at.y, a_flock.middle.z + at.z);
+		}
+
+		// Now and then one of them caws, and sometimes another one answers
+		void Call(Flock& a_flock, float a_delta, bool a_moves)
+		{
+			if (a_flock.caller >= 0 && a_moves) {
+				if (a_flock.sound.IsPlaying()) {
+					PutAt(a_flock);  // it flies on
+				} else {
+					a_flock.caller = -1;
+				}
+			}
+			a_flock.quiet -= a_delta;
+			if (a_flock.quiet > 0.0f || a_flock.count <= 0 || settings.crowVolume <= 0.0f) {
+				return;
+			}
+			a_flock.quiet = a_flock.mind.Roll(0.0f, 1.0f) < 0.3f ? a_flock.mind.Roll(1.2f, 2.8f) : a_flock.mind.Roll(6.0f, 19.0f);
+			const int   any = (std::min)(a_flock.count - 1, static_cast<int>(a_flock.mind.Roll(0.0f, static_cast<float>(a_flock.count))));
+			const int   who = a_flock.calls >= 0 ? a_flock.calls : any;
+			a_flock.calls = -1;
+			const auto& bird = a_flock.birds[who];
+			const auto  camera = RE::PlayerCamera::GetSingleton();
+			const auto  place = a_flock.middle + RE::NiPoint3{ bird.at.x, bird.at.y, bird.at.z };
+			if (bird.seen < 0.5f || !camera || !camera->cameraRoot || camera->cameraRoot->world.translate.GetDistance(place) > 6000.0f) {
+				return;
+			}
+			const auto data = RE::TESDataHandler::GetSingleton();
+			const auto audio = RE::BSAudioManager::GetSingleton();
+			const auto form = data ? data->LookupForm<RE::BGSSoundDescriptorForm>(0x818, "Rigor Mortis.esp") : nullptr;
+			a_flock.sound = {};
+			const bool good = form && audio && audio->BuildSoundDataFromDescriptor(a_flock.sound, form) && a_flock.sound.IsValid();
+			bool       plays = false;
+			if (good) {
+				a_flock.caller = who;
+				PutAt(a_flock);
+				a_flock.sound.SetVolume(std::clamp(settings.crowVolume * 0.7f, 0.0f, 1.0f));
+				plays = a_flock.sound.Play();
+			}
+			if (!told) {
+				told = true;
+				SKSE::log::info("Caw: form {}, sound {}, plays {}", form != nullptr, good, plays);
+			}
+		}
+
+		static Crows::Vec Rel(const Flock& a_flock, const RE::NiPoint3& a_place)
+		{
+			return { a_place.x - a_flock.middle.x, a_place.y - a_flock.middle.y, a_place.z - a_flock.middle.z };
+		}
+
+		static RE::NiPoint3 Real(const Flock& a_flock, const Crows::Vec& a_place)
+		{
+			return { a_place.x + a_flock.middle.x, a_place.y + a_flock.middle.y, a_place.z + a_flock.middle.z };
+		}
+
+		static RE::bhkWorld* World(const RE::Actor* a_actor)
+		{
+			const auto cell = a_actor ? a_actor->GetParentCell() : nullptr;
+			return cell ? cell->GetbhkWorld() : nullptr;
+		}
+
+		static bool Free(RE::bhkWorld* a_world, const RE::NiPoint3& a_from, const RE::NiPoint3& a_to)
+		{
+			const float     scale = RE::bhkWorld::GetWorldScale();
+			RE::bhkPickData pick;
+			pick.rayInput.from = a_from * scale;
+			pick.rayInput.to = a_to * scale;
+			pick.rayInput.filterInfo = static_cast<std::uint32_t>(RE::COL_LAYER::kCharController);
+			a_world->PickObject(pick);
+			return !pick.rayOutput.HasHit();
+		}
+
+		// How close you may come before they fly up
+		static float Fear()
+		{
+			const auto player = RE::PlayerCharacter::GetSingleton();
+			return player && player->IsSneaking() ? 150.0f : player && player->IsInCombat() ? 600.0f : 300.0f;
+		}
+
+		static float Away(const RE::NiPoint3& a_place)
+		{
+			const auto player = RE::PlayerCharacter::GetSingleton();
+			return player ? player->GetPosition().GetDistance(a_place) : 1e6f;
+		}
+
+		static std::vector<RE::NiPoint3> Parts(RE::NiAVObject* a_model)
+		{
+			static constexpr const char* names[]{ "NPC Head [Head]", "NPC Spine2 [Spn2]", "NPC Spine1 [Spn1]", "NPC Pelvis [Pelv]", "NPC L Thigh [LThg]", "NPC R Thigh [RThg]", "NPC L Calf [LClf]", "NPC R Calf [RClf]", "NPC L Forearm [LLar]", "NPC R Forearm [RLar]" };
+			std::vector<RE::NiPoint3> parts;
+			for (const auto name : names) {
+				if (const auto bone = a_model->GetObjectByName(name)) {
+					parts.push_back(bone->world.translate);
+				}
+			}
+			return parts;
+		}
+
+		// Points all over the skin, for bodies of any shape
+		static std::vector<RE::NiPoint3> Points(RE::NiAVObject* a_model)
+		{
+			using V = RE::BSGraphics::Vertex;
+			std::vector<RE::NiPoint3> points;
+			RE::BSVisit::TraverseScenegraphGeometries(a_model, [&](RE::BSGeometry* a_geometry) {
+				const auto skin = a_geometry->GetGeometryRuntimeData().skinInstance.get();
+				const auto data = skin ? skin->skinData.get() : nullptr;
+				const auto from = skin ? skin->skinPartition.get() : nullptr;
+				if (!data || !data->boneData || !skin->bones || !from || !from->numPartitions || !from->vertexCount || !from->partitions.data() || a_geometry->GetFlags().any(RE::NiAVObject::Flag::kHidden) || a_geometry->AsDynamicTriShape()) {
+					return RE::BSVisit::BSVisitControl::kContinue;
+				}
+				const auto buffer = from->partitions[0].buffData;
+				auto       desc = from->partitions[0].vertexDesc;
+				const auto stride = desc.GetSize();
+				const auto at = desc.HasFlag(V::VF_SKINNED) ? desc.GetAttributeOffset(V::VA_SKINNING) : 0u;
+				if (!buffer || !buffer->rawVertexData || !buffer->vertexBuffer || at < 12 || at + 12 > stride) {
+					return RE::BSVisit::BSVisitControl::kContinue;
+				}
+				REX::W32::D3D11_BUFFER_DESC size{};
+				reinterpret_cast<REX::W32::ID3D11Buffer*>(buffer->vertexBuffer)->GetDesc(&size);
+				if (size.byteWidth != static_cast<std::size_t>(from->vertexCount) * stride) {
+					return RE::BSVisit::BSVisitControl::kContinue;
+				}
+				const std::uint32_t step = (std::max)(1u, from->vertexCount / 700u);
+				for (std::uint32_t i = 0; i < from->vertexCount; i += step) {
+					const auto   point = buffer->rawVertexData + static_cast<std::size_t>(i) * stride;
+					RE::NiPoint3 place;
+					std::memcpy(&place, point, 12);
+					int   most = 0;
+					float weight = -1.0f;
+					for (int k = 0; k < 4; ++k) {
+						std::uint16_t half;
+						std::memcpy(&half, point + at + 2 * k, 2);
+						if (const float own = Wounds::FromHalf(half); own > weight) {
+							weight = own;
+							most = point[at + 8 + k];
+						}
+					}
+					if (static_cast<std::uint32_t>(most) < data->bones && skin->bones[most]) {
+						points.push_back(skin->bones[most]->world * (data->boneData[most].skinToBone * place));
+					}
+				}
+				return RE::BSVisit::BSVisitControl::kContinue;
+			});
+			return points;
+		}
+
+		// Another one stands there, or is about to
+		static bool Taken(const Flock& a_flock, int a_index, const RE::NiPoint3& a_spot, float a_room)
+		{
+			for (int i = 0; i < a_flock.count; ++i) {
+				const auto& guest = a_flock.guests[i];
+				if (i == a_index || guest.state == Flock::Guest::kFlies) {
+					continue;
+				}
+				const auto close = [&](const Crows::Vec& a_other) { return (a_other - Rel(a_flock, a_spot)).Flat() < a_room; };
+				if (guest.state == Flock::Guest::kComes ? close(a_flock.birds[i].spot) : close(guest.walker.at) || close(guest.walker.goal)) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		// Deeper than its feet
+		static bool IsWet(const RE::NiPoint3& a_ground)
+		{
+			const auto tes = RE::TES::GetSingleton();
+			const auto cell = tes ? tes->GetCell(a_ground) : nullptr;
+			if (!cell) {
+				return false;
+			}
+			const auto  under = [&](float a_height) { return std::isfinite(a_height) && std::fabs(a_height) < 1e6f && a_height > a_ground.z + 2.5f; };
+			float       height = -1e9f;
+			return under(tes->GetWaterHeight(a_ground, cell)) || (cell->GetWaterHeight(a_ground, height) && under(height));
+		}
+
+		static bool Open(RE::bhkWorld* a_world, const RE::NiPoint3& a_spot, float a_top, float a_bottom, float& a_ground)
+		{
+			float roof = 0.0f;
+			return Below(a_world, a_spot.x, a_spot.y, a_top, a_bottom, a_ground) && Below(a_world, a_spot.x, a_spot.y, a_top + 1450.0f, a_bottom, roof) && std::fabs(roof - a_ground) <= 12.0f;
+		}
+
+		// A place to stand next to the body, looking at a part of it
+		static bool Place(Flock& a_flock, int a_index, RE::Actor* a_body, RE::NiPoint3& a_spot, RE::NiPoint3& a_part)
+		{
+			const auto model = a_body->Get3D(false);
+			const auto world = World(a_body);
+			if (!model || !world) {
+				return false;
+			}
+			const auto parts = Parts(model);
+			if (parts.size() < 6) {
+				return PlaceBy(a_flock, a_index, Points(model), world, a_spot, a_part);
+			}
+			for (int tries = 0; tries < 12; ++tries) {
+				const auto  part = parts[static_cast<std::size_t>(a_flock.mind.Roll(0.0f, (std::min)(6.0f, static_cast<float>(parts.size())) - 0.01f))];
+				const float angle = a_flock.mind.Roll(0.0f, 6.2832f);
+				const float reach = a_flock.mind.Roll(25.0f, 29.0f);
+				const RE::NiPoint3 spot{ part.x + std::cos(angle) * reach, part.y + std::sin(angle) * reach, part.z };
+				if (Taken(a_flock, a_index, spot, 34.0f) || std::ranges::any_of(parts, [&](const RE::NiPoint3& a_other) { return std::hypot(a_other.x - spot.x, a_other.y - spot.y) < 17.0f; })) {
+					continue;  // it would stand in the body
+				}
+				float ground = 0.0f;
+				if (!Open(world, spot, part.z + 50.0f, part.z - 70.0f, ground) || std::fabs(ground - part.z) > 40.0f || IsWet({ spot.x, spot.y, ground })) {
+					continue;
+				}
+				a_spot = { spot.x, spot.y, ground };
+				a_part = { part.x, part.y, part.z + 4.0f };
+				return true;
+			}
+			return false;
+		}
+
+		// The same for animals: from a point on the skin outward, until it is clear of the body
+		static bool PlaceBy(Flock& a_flock, int a_index, const std::vector<RE::NiPoint3>& a_points, RE::bhkWorld* a_world, RE::NiPoint3& a_spot, RE::NiPoint3& a_part)
+		{
+			if (a_points.size() < 30) {
+				return false;
+			}
+			const float lowest = std::ranges::min_element(a_points, {}, &RE::NiPoint3::z)->z;  // most points of a large animal are high up
+			RE::NiPoint3 center;
+			for (const auto& point : a_points) {
+				center += point;
+			}
+			center = center / static_cast<float>(a_points.size());
+			int inside = 0, taken = 0, blocked = 0, wet = 0, far_ = 0;
+			for (int tries = 0; tries < 24; ++tries) {
+				const auto  from = a_points[static_cast<std::size_t>(a_flock.mind.Roll(0.0f, static_cast<float>(a_points.size()) - 0.51f)) % a_points.size()];
+				const float angle = std::atan2(from.y - center.y, from.x - center.x) + a_flock.mind.Roll(-0.7f, 0.7f);
+				RE::NiPoint3 spot = from;
+				bool         clear = false;
+				for (float reach = 16.0f; reach < 200.0f && !clear; reach += 3.0f) {
+					spot = { from.x + std::cos(angle) * reach, from.y + std::sin(angle) * reach, from.z };
+					clear = std::ranges::none_of(a_points, [&](const RE::NiPoint3& a_other) { return (a_other.x - spot.x) * (a_other.x - spot.x) + (a_other.y - spot.y) * (a_other.y - spot.y) < 256.0f; });
+				}
+				float ground = 0.0f;
+				if (!clear) {
+					++inside;
+					continue;
+				}
+				if (Taken(a_flock, a_index, spot, 34.0f)) {
+					++taken;
+					continue;
+				}
+				if (!Open(a_world, spot, from.z + 50.0f, (std::min)(from.z - 120.0f, lowest - 60.0f), ground)) {
+					++blocked;
+					continue;
+				}
+				if (IsWet({ spot.x, spot.y, ground })) {
+					++wet;
+					continue;
+				}
+				// What it can reach from there
+				const RE::NiPoint3* best = nullptr;
+				float               least = 23.0f;
+				for (const auto& point : a_points) {
+					const float away = std::hypot(point.x - spot.x, point.y - spot.y);
+					if (away < least && point.z > ground - 6.0f && point.z < ground + 24.0f) {
+						least = away;
+						best = &point;
+					}
+				}
+				if (!best) {
+					++far_;
+					continue;
+				}
+				a_spot = { spot.x, spot.y, ground };
+				a_part = { best->x, best->y, (std::max)(best->z, ground + 2.0f) };
+				return true;
+			}
+			SKSE::log::info("No place: {} inside, {} taken, {} blocked, {} wet, {} out of reach", inside, taken, blocked, wet, far_);
+			return false;
+		}
+
+		// It hops in a straight line, and not over the body
+		static bool Around(RE::NiAVObject* a_model, const RE::NiPoint3& a_from, const RE::NiPoint3& a_to)
+		{
+			auto parts = Parts(a_model);
+			if (parts.size() < 6) {
+				parts = Points(a_model);
+			}
+			for (int i = 1; i < 10; ++i) {
+				const auto at = a_from + (a_to - a_from) * (static_cast<float>(i) / 10.0f);
+				if (std::ranges::any_of(parts, [&](const RE::NiPoint3& a_part) { return std::hypot(a_part.x - at.x, a_part.y - at.y) < 13.0f; })) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		// Some of them come down to eat, and fly up again when you come close
+		void Visit(Flock& a_flock, float a_delta)
+		{
+			using Guest = Flock::Guest;
+			std::erase_if(a_flock.food, [&](const auto& a_entry) { return time - a_entry.second > 3.0f; });
+			if (!a_flock.ground) {
+				return;
+			}
+			int  below = 0;
+			bool coming = false;
+			for (int i = 0; i < a_flock.count; ++i) {
+				auto& guest = a_flock.guests[i];
+				auto& bird = a_flock.birds[i];
+				if (guest.state == Guest::kFlies) {
+					continue;
+				}
+				const auto eaten = a_flock.food.contains(guest.eats) ? a_flock.bodies.find(guest.eats) : a_flock.bodies.end();
+				const auto body = eaten != a_flock.bodies.end() ? Loaded(eaten->second) : nullptr;
+				const auto model = body ? body->Get3D(false) : nullptr;
+				const bool gone = a_flock.leaves || !model || model->worldBound.center.GetDistance(guest.meal) > 45.0f;
+				if (guest.state == Guest::kComes) {
+					if (gone || Away(Real(a_flock, bird.spot)) < Fear() * 1.2f) {
+						if (bird.past) {
+							bird.flee = { bird.face.x, bird.face.y, 0.8f };
+							bird.flees = 1.0f;
+						}
+						guest.state = Guest::kFlies;
+						a_flock.rest = a_flock.mind.Roll(15.0f, 30.0f);
+					} else {
+						++below;
+						coming = true;
+					}
+					continue;
+				}
+				auto&      walker = guest.walker;
+				const auto here = Real(a_flock, walker.at);
+				const bool scared = Away(here) < Fear();
+				if (gone && guest.alarm < 0.0f) {
+					guest.alarm = a_flock.mind.Roll(0.1f, 1.5f);
+				}
+				if (scared || (guest.alarm >= 0.0f && (guest.alarm -= a_delta) <= 0.0f)) {
+					const auto player = RE::PlayerCharacter::GetSingleton();
+					const auto from = player ? here - player->GetPosition() : RE::NiPoint3{ 1.0f, 0.0f, 0.0f };
+					SKSE::log::info("[{:08X}] crow {} flies up after {:.0f} s: {}", guest.eats, i, walker.since, scared ? "someone is close" : gone ? "the food is gone" : "another one did");
+					// Not all the same way, and not through a rock or a wall
+					const float side = i % 2 ? 1.0f : -1.0f;
+					const float ahead = std::atan2(from.y, from.x);
+					float       turn = ahead + side * a_flock.mind.Roll(0.15f, 0.7f);
+					if (const auto space = World(body)) {
+						for (const float aside : { 0.0f, 0.5f, -0.9f, 1.0f, -1.4f, 1.6f, -2.0f, 2.2f }) {
+							const float        way = turn + side * aside;
+							const RE::NiPoint3 start = here + RE::NiPoint3{ 0.0f, 0.0f, 16.0f };
+							const RE::NiPoint3 out{ std::cos(way), std::sin(way), 0.0f };
+							const RE::NiPoint3 wing{ -out.y * 35.0f, out.x * 35.0f, 0.0f };
+							const RE::NiPoint3 end = start + out * 170.0f + RE::NiPoint3{ 0.0f, 0.0f, 230.0f };
+							if (Free(space, start, end) && Free(space, start, end + wing) && Free(space, start, end - wing)) {
+								turn = way;
+								break;
+							}
+						}
+					}
+					a_flock.mind.Rise(bird, walker, { std::cos(turn), std::sin(turn), 0.0f });
+					a_flock.floors[i] = -1e6f;
+					Hide(a_flock, i);
+					guest.state = Guest::kFlies;
+					guest.alarm = -1.0f;
+					a_flock.rest = a_flock.mind.Roll(20.0f, 40.0f);
+					if (scared) {
+						// It warns the others
+						a_flock.quiet = (std::min)(a_flock.quiet, 0.15f);
+						a_flock.calls = i;
+						for (int k = 0; k < a_flock.count; ++k) {
+							auto& other = a_flock.guests[k];
+							if (other.state == Guest::kStands && other.alarm < 0.0f && (other.walker.at - walker.at).Flat() < 900.0f) {
+								other.alarm = a_flock.mind.Roll(0.08f, 0.6f);
+							}
+						}
+					}
+					continue;
+				}
+				++below;
+				const auto world = World(body);
+				a_flock.mind.Walk(walker, a_delta, [&](float a_x, float a_y, float& a_z) {
+					float height = 0.0f;
+					if (!world || Taken(a_flock, i, Real(a_flock, { a_x, a_y, 0.0f }), 24.0f) ||
+						!Below(world, a_flock.middle.x + a_x, a_flock.middle.y + a_y, a_flock.middle.z + walker.at.z + 40.0f, a_flock.middle.z + walker.at.z - 40.0f, height)) {
+						return false;
+					}
+					a_z = height - a_flock.middle.z;
+					return !IsWet({ a_flock.middle.x + a_x, a_flock.middle.y + a_y, height });
+				});
+				if (walker.bored) {
+					walker.bored = false;
+					RE::NiPoint3 spot;
+					RE::NiPoint3 part;
+					if (body && model && Place(a_flock, i, body, spot, part) && spot.GetDistance(here) < 110.0f && Around(model, here, spot)) {
+						walker.goal = Rel(a_flock, spot);
+						walker.food = Rel(a_flock, part);
+					}
+				}
+				Stand(a_flock, i);
+			}
+			// One after the other, and some of them stay in the air
+			if ((a_flock.rest -= a_delta) > 0.0f || a_flock.leaves || a_flock.food.empty() || coming || below >= std::clamp(static_cast<int>(std::lround(static_cast<float>(a_flock.count) * a_flock.share)), 1, 4)) {
+				return;
+			}
+			a_flock.rest = 3.0f;
+			const auto next = std::next(a_flock.food.begin(), static_cast<int>(a_flock.mind.Roll(0.0f, static_cast<float>(a_flock.food.size()) - 0.01f)))->first;
+			const auto known = a_flock.bodies.find(next);
+			const auto actor = known != a_flock.bodies.end() ? Loaded(known->second) : nullptr;
+			const auto world = World(actor);
+			const int  who = (std::min)(a_flock.count - 1, static_cast<int>(a_flock.mind.Roll(0.0f, static_cast<float>(a_flock.count))));
+			auto&      bird = a_flock.birds[who];
+			if (!world || a_flock.guests[who].state != Guest::kFlies || bird.wait > 0.0f || bird.seen < 0.9f || bird.at.Flat() > 1500.0f) {
+				a_flock.rest = 0.5f;
+				return;
+			}
+			RE::NiPoint3 spot;
+			RE::NiPoint3 part;
+			if (const bool found = Place(a_flock, who, actor, spot, part); !found || Away(spot) < Fear() * 1.4f || Away(spot) > 4000.0f) {
+				if (!found && a_flock.told != next) {
+					a_flock.told = next;
+					SKSE::log::info("[{:08X}] {}: no place for a crow yet, {} parts, {} points", next, actor->GetName(), Parts(actor->Get3D(false)).size(), Points(actor->Get3D(false)).size());
+				}
+				return;
+			}
+			// From its own side if the way is free there, or else from another
+			const auto  to = Rel(a_flock, spot);
+			const float side = std::atan2(bird.at.y - to.y, bird.at.x - to.x);
+			for (int i = 0; i < 8; ++i) {
+				const float        angle = side + (i % 2 ? -0.785f : 0.785f) * static_cast<float>((i + 1) / 2);
+				const RE::NiPoint3 entry{ spot.x + std::cos(angle) * 420.0f, spot.y + std::sin(angle) * 420.0f, spot.z + 250.0f };
+				if (Free(world, entry, spot + RE::NiPoint3{ 0.0f, 0.0f, 14.0f })) {
+					bird.entry = Rel(a_flock, entry);
+					bird.spot = to;
+					bird.food = Rel(a_flock, part);
+					bird.past = false;
+					bird.down = 0.0f;
+					auto& guest = a_flock.guests[who];
+					guest.eats = next;
+					guest.meal = actor->Get3D(false)->worldBound.center;
+					guest.alarm = -1.0f;
+					guest.state = Guest::kComes;
+					a_flock.rest = a_flock.mind.Roll(4.0f, 14.0f);
+					SKSE::log::info("[{:08X}] {}: crow {} comes down, {} are there, you are {:.0f} away", next, actor->GetName(), who, below, Away(spot));
+					return;
+				}
+			}
+		}
+
+		static void Hide(Flock& a_flock, int a_index)
+		{
+			if (a_flock.stands[a_index][0]) {
+				a_flock.stands[a_index][0]->local.scale = 0.001f;
+			}
+			for (const int k : { 1, 3 }) {
+				if (a_flock.bones[a_index][k]) {
+					a_flock.bones[a_index][k]->local.scale = 1.0f;
+				}
+			}
+		}
+
+		// Shows the one on the ground. Right after it came down the wings of the other model fold away
+		static void Stand(Flock& a_flock, int a_index)
+		{
+			const auto& bones = a_flock.stands[a_index];
+			auto&       bird = a_flock.birds[a_index];
+			const auto& walker = a_flock.guests[a_index].walker;
+			if (std::ranges::any_of(bones, [](const auto a_bone) { return !a_bone; })) {
+				return;
+			}
+			const auto set = [](RE::NiAVObject* a_bone, float a_turn, float a_down) {
+				const float c = std::cos(a_turn), s = std::sin(a_turn), d = std::cos(a_down), e = std::sin(a_down);
+				auto&       to = a_bone->local.rotate.entry;
+				to[0][0] = c, to[0][1] = -s * d, to[0][2] = -s * e;
+				to[1][0] = s, to[1][1] = c * d, to[1][2] = c * e;
+				to[2][0] = 0.0f, to[2][1] = -e, to[2][2] = d;
+			};
+			const auto feet = walker.at + Crows::Vec{ 0.0f, 0.0f, walker.lift };
+			bones[0]->local.translate = Real(a_flock, feet) - a_flock.origin;
+			bones[0]->local.scale = bird.size;
+			set(bones[0], walker.heading - 1.5708f, 0.0f);
+			set(bones[1], 0.0f, walker.body);
+			set(bones[2], walker.turn * 0.5f, walker.neck);
+			set(bones[3], walker.turn * 0.5f, walker.head);
+
+			bird.at = walker.at + Crows::Vec{ 0.0f, 0.0f, 12.0f };  // its voice comes from there
+			const float fold = 1.0f - walker.since / 0.22f;
+			const auto& wings = a_flock.bones[a_index];
+			if (std::ranges::all_of(wings, [](const auto a_bone) { return a_bone != nullptr; })) {
+				if (fold > 0.0f) {
+					wings[1]->local.scale = wings[3]->local.scale = (std::max)(0.01f, fold);
+				} else {
+					wings[0]->local.scale = 0.001f;
+					wings[1]->local.scale = wings[3]->local.scale = 1.0f;
+				}
+			}
+		}
+
+		// They stay above hills, roofs and cliffs
+		static void Look(Flock& a_flock, int a_index)
+		{
+			const auto tes = RE::TES::GetSingleton();
+			const auto host = a_flock.bodies.find(a_flock.host);
+			const auto actor = host != a_flock.bodies.end() ? Loaded(host->second) : nullptr;
+			const auto cell = actor ? actor->GetParentCell() : nullptr;
+			const auto world = cell ? cell->GetbhkWorld() : nullptr;
+			const auto middle = a_flock.middle;
+			a_flock.floors[a_index] = Crows::Flock::Look(a_flock.birds[a_index], a_flock.floors[a_index], [&](float a_x, float a_y, float& a_top) {
+				float      land = 0.0f;
+				const bool known = tes && tes->GetLandHeight({ middle.x + a_x, middle.y + a_y, middle.z }, land);
+				float      top = 0.0f;
+				const bool hit = world && Below(world, middle.x + a_x, middle.y + a_y, middle.z + 3500.0f, known ? land - 10.0f : middle.z - 300.0f, top);
+				if (!known && !hit) {
+					return false;
+				}
+				a_top = (hit && known ? (std::max)(land + 150.0f, top) : hit ? top : land + 150.0f) - middle.z;
+				return true;
+			});
+		}
+
+		static void Pose(Flock& a_flock, int a_index, bool a_here)
+		{
+			const auto& bones = a_flock.bones[a_index];
+			const auto& bird = a_flock.birds[a_index];
+			if (std::ranges::any_of(bones, [](const auto a_bone) { return !a_bone; })) {
+				return;
+			}
+			Crows::Vec axes[3];
+			Crows::Flock::Axes(bird, axes[0], axes[1], axes[2]);
+			for (int k = 0; k < 3; ++k) {
+				bones[0]->local.rotate.entry[0][k] = axes[k].x;
+				bones[0]->local.rotate.entry[1][k] = axes[k].y;
+				bones[0]->local.rotate.entry[2][k] = axes[k].z;
+			}
+			const auto at = bird.at + axes[2] * bird.lift;
+			bones[0]->local.translate = a_flock.middle - a_flock.origin + RE::NiPoint3{ at.x, at.y, at.z };
+			bones[0]->local.scale = a_here ? (std::max)(0.001f, bird.size * bird.seen) : 0.001f;
+			for (int k = 1; k < 5; ++k) {
+				const float angle = (k % 2 ? bird.arm : bird.hand) * (k < 3 ? 1.0f : -1.0f);
+				auto&       turn = bones[k]->local.rotate.entry;
+				turn[0][0] = turn[2][2] = std::cos(angle);
+				turn[2][0] = std::sin(angle);
+				turn[0][2] = -turn[2][0];
+			}
+		}
+
+		void Ask(Flock& a_flock)
+		{
+			a_flock.waiting = true;
+			SKSE::GetTaskInterface()->AddTask([this, serial = a_flock.serial] {
+				const std::scoped_lock guard{ lock };
+				if (const auto it = std::ranges::find_if(all, [&](const auto& a_entry) { return a_entry->serial == serial; }); it != all.end()) {
+					(*it)->waiting = false;
+					Start(**it);
+				}
+			});
+		}
+
+		void Start(Flock& a_flock)
+		{
+			const auto host = std::ranges::find_if(a_flock.bodies, [](const auto& a_entry) { return Loaded(a_entry.second) != nullptr; });
+			const auto actor = host != a_flock.bodies.end() ? Loaded(host->second) : nullptr;
+			const auto body = actor ? actor->Get3D(false) : nullptr;
+			const auto scene = body ? body->parent : nullptr;
+			if (!scene || missing) {
+				return;
+			}
+			if (!original) {
+				const auto error = RE::BSModelDB::Demand("Effects\\LVX_Crows.nif", original, RE::BSModelDB::DBTraits::ArgsType{});
+				SKSE::log::info("Crow mesh: {} (code {})", original ? "ready" : "missing", static_cast<int>(error));
+				if (!original) {
+					missing = true;
+					return;
+				}
+			}
+			a_flock.model.reset(original->Clone());
+			const auto root = a_flock.model ? a_flock.model->AsNode() : nullptr;
+			if (!root) {
+				a_flock.model = nullptr;
+				return;
+			}
+			a_flock.host = host->first;
+			a_flock.origin = a_flock.middle;
+			if (!standing && !told2) {
+				told2 = true;
+				const auto error = RE::BSModelDB::Demand("Effects\\LVX_CrowsDown.nif", standing, RE::BSModelDB::DBTraits::ArgsType{});
+				SKSE::log::info("Mesh of crows on the ground: {} (code {})", standing ? "ready" : "missing", static_cast<int>(error));
+			}
+			a_flock.ground.reset(standing ? standing->Clone() : nullptr);
+			const auto below = a_flock.ground ? a_flock.ground->AsNode() : nullptr;
+			a_flock.stands = {};
+			for (int i = 0; below && i < kMost; ++i) {
+				static constexpr const char* joints[]{ "", "B", "N", "H" };
+				for (int k = 0; k < 4; ++k) {
+					a_flock.stands[i][k] = below->GetObjectByName(fmt::format("LVX_Down{}{}", i, joints[k]));
+				}
+				Hide(a_flock, i);
+			}
+			static constexpr const char* parts[]{ "", "R", "RR", "L", "LL" };
+			for (int i = 0; i < kMost; ++i) {
+				for (int k = 0; k < 5; ++k) {
+					a_flock.bones[i][k] = root->GetObjectByName(fmt::format("LVX_Crow{}{}", i, parts[k]));
+				}
+				if (a_flock.bones[i][0]) {
+					a_flock.bones[i][0]->local.scale = 0.001f;
+				}
+				if (i < a_flock.count) {
+					Look(a_flock, i);
+					Pose(a_flock, i, true);
+				}
+			}
+			RE::NiTransform place;
+			place.translate = a_flock.origin;
+			for (const auto one : { root, below }) {
+				if (!one) {
+					continue;
+				}
+				one->local = scene->world.Invert() * place;
+				one->GetFlags().set(RE::NiAVObject::Flag::kAlwaysDraw, RE::NiAVObject::Flag::kIgnoreFade);
+				RE::BSVisit::TraverseScenegraphGeometries(one, [](RE::BSGeometry* a_geometry) {
+					a_geometry->GetFlags().set(RE::NiAVObject::Flag::kAlwaysDraw);  // they fly far from where the model is
+					return RE::BSVisit::BSVisitControl::kContinue;
+				});
+				if (const auto fade = one->AsFadeNode()) {
+					fade->GetRuntimeData().currentFade = 1.0f;
+				}
+				scene->AttachChild(one, false);
+				RE::NiUpdateData update{};
+				update.flags = RE::NiUpdateData::Flag::kDirty;
+				one->Update(update);
+			}
+		}
+
+		RE::NiPointer<RE::NiNode>           original;
+		RE::NiPointer<RE::NiNode>           standing;  // the same crows, on the ground
+		bool                                told2 = false;
+		std::vector<std::unique_ptr<Flock>> all;
+		bool                                told = false;
+		float                               time = 0.0f;
+		bool                                missing = false;
+	} crows;
 
 	// ---------- The paint of a dead body ----------
 	// Drawn for each mesh in the background, so that it runs on over the edges of the texture, from the body to the hands, feet and head
@@ -4783,6 +5672,30 @@ namespace
 		int                                held = 0;
 	} undeadFX;
 
+	// Crows look for people and larger animals, from some time after death until little is left. Only outside, by day and in dry weather
+	bool CrowsCome(RE::Actor* a_actor, const Body& a_body)
+	{
+		if (settings.crows <= 0.0f || a_body.clock < settings.bloatStart * 0.25f || a_body.clock >= settings.draugr * (a_body.person ? 1.0f : 0.5f) || a_body.frost >= settings.lightFrost) {
+			return false;
+		}
+		const auto cell = a_actor->GetParentCell();
+		const auto sky = RE::Sky::GetSingleton();
+		const auto calendar = RE::Calendar::GetSingleton();
+		if (!cell || cell->IsInteriorCell() || !sky || sky->mode.get() != RE::Sky::Mode::kFull || sky->IsRaining() || sky->IsSnowing()) {
+			return false;
+		}
+		const float hour = calendar ? calendar->GetHour() : 12.0f;
+		if (hour < 6.0f || hour >= 19.0f || !Flesh::IsFound(a_actor->GetFormID() ^ 0x3C91u, 0.6f * settings.crows)) {
+			return false;
+		}
+		if (a_body.person) {
+			return true;
+		}
+		const auto race = a_actor->GetRace();
+		const auto model = a_actor->Get3D(false);
+		return race && model && model->worldBound.radius > 45.0f && (race->HasKeywordString("ActorTypeAnimal") || race->HasKeywordString("ActorTypeGiant") || race->HasKeywordString("ActorTypeTroll"));
+	}
+
 	void Tick(RE::Actor* a_actor, Body& a_body)
 	{
 		const auto  place = surroundings.At(a_actor);
@@ -4843,6 +5756,9 @@ namespace
 				a_body.shape = shape;
 				people.Dress(a_actor, shape);
 			}
+		}
+		if (CrowsCome(a_actor, a_body)) {
+			crows.Want(a_actor, first || hours > 0.25f, a_body.clock >= settings.bloatStart, a_body.person);
 		}
 		if (const auto after = StageName(a_body); first || after != before || a_body.why != place.why) {
 			a_body.why = place.why;
@@ -5183,6 +6099,7 @@ namespace
 		people.Forget();
 		stains.Forget();
 		flies.Forget();
+		crows.Forget();
 		limbs.Forget();
 		pieces.Forget();
 	}
@@ -5340,7 +6257,9 @@ namespace
 		body.clock = next;
 		body.updated = Now();
 		body.loaded = false;  // so that everything is set at once, as for a body that comes into view
+		crows.fresh = true;
 		Tick(actor, body);
+		crows.fresh = false;
 		const auto text = fmt::format("{}: {}, {:.0f} hours{}", actor->GetName(), StageName(body), body.clock,
 			!body.person ? "" : std::array{ ", no holes", ", few holes", ", some holes", ", many holes" }[Flesh::HolesOf(actor->GetFormID())]);
 		RE::DebugNotification(text.c_str());
@@ -5421,6 +6340,7 @@ namespace
 			frost.Update(a_delta);
 			people.Update(a_delta);
 			flies.Update(a_delta);
+			crows.Update(a_delta);
 			painting = (std::max)(painting, std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - paints).count());
 			if (People::dressed > 0) {  // every frame, or the new body is seen before it is fitted
 				--People::dressed;
