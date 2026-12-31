@@ -32,6 +32,7 @@
 
 #include "Paint.h"
 #include "Tone.h"
+#include "Maggots.h"
 #include "Wounds.h"
 
 SKSEPluginInfo(
@@ -72,6 +73,8 @@ namespace
 		bool  wounds = true;
 		float woundDepth = 2.2f;
 		float woundChance = 0.55f;
+		float maggots = 1.0f;
+		float flies = 1.0f;
 		float testHoles = -1.0f;  // only for tests: 0 to 3, the same for everyone
 		float lightFrost = 2.0f;
 		float frozen = 6.0f;
@@ -172,6 +175,8 @@ namespace
 		flag("People", "bWounds", settings.wounds);
 		number("People", "fWoundDepth", settings.woundDepth);
 		number("People", "fWoundChance", settings.woundChance);
+		number("People", "fMaggots", settings.maggots);
+		number("People", "fFlies", settings.flies);
 		number("Test", "iHoles", settings.testHoles);
 		number("People", "fSwelling", settings.swell);
 		number("Times", "fLightFrost", settings.lightFrost);
@@ -1068,10 +1073,60 @@ namespace
 		}
 
 		// The step, the pattern and the number of holes in one number. 0 = whole
-		static int Code(int a_step, RE::FormID a_body)
+		static int Code(int a_step, RE::FormID a_body, bool a_maggots)
 		{
 			const int holes = HolesOf(a_body);
-			return a_step && holes ? holes << 7 | PatternOf(a_body) << 4 | a_step : 0;
+			return a_step && holes ? (a_maggots && a_step >= kHatched && a_step <= kSteps ? kSwarm : 0) | holes << 7 | PatternOf(a_body) << 4 | a_step : 0;
+		}
+
+		static constexpr int kHatched = 3;  // the first step with maggots. Once the wounds are dry they are gone
+		static constexpr int kSwarm = 512;
+
+		// a_chance: of the place it lies in. Always the same bodies
+		static bool IsFound(RE::FormID a_body, float a_chance)
+		{
+			return static_cast<float>((a_body ^ 0x5A17u) * 2654435761u >> 16) / 65536.0f < a_chance;
+		}
+
+		// A place in the wounds of a body, for a fly to sit on: a bone, and where that is seen from it
+		static bool SpotIn(RE::NiAVObject* a_body, std::minstd_rand& a_random, RE::NiPointer<RE::NiAVObject>& a_bone, RE::NiPoint3& a_spot, RE::NiPoint3& a_out)
+		{
+			std::vector<std::pair<const Ours*, RE::NiSkinInstance*>> found;
+			RE::BSVisit::TraverseScenegraphGeometries(a_body, [&](RE::BSGeometry* a_geometry) {
+				const auto skin = a_geometry->GetGeometryRuntimeData().skinInstance.get();
+				const auto ours = skin && skin->skinPartition ? AsOurs(skin->skinPartition.get()) : nullptr;
+				if (ours && ours->flesh && ours->poses.empty() && ours->vertexCount && skin->bones && skin->skinData && skin->skinData->boneData) {
+					found.emplace_back(ours, skin);
+				}
+				return RE::BSVisit::BSVisitControl::kContinue;
+			});
+			if (found.empty()) {
+				return false;
+			}
+			const auto& [ours, skin] = found[a_random() % found.size()];
+			const auto   point = ours->vertices.data() + static_cast<std::size_t>(a_random() % ours->vertexCount) * Wounds::kFleshStride;
+			RE::NiPoint3 at;
+			std::memcpy(&at, point, 12);
+			const RE::NiPoint3 out{ point[20] / 127.5f - 1.0f, point[21] / 127.5f - 1.0f, point[22] / 127.5f - 1.0f };
+			// The bone that holds most of it
+			int   most = 0;
+			float weight = -1.0f;
+			for (int k = 0; k < 4; ++k) {
+				std::uint16_t half;
+				std::memcpy(&half, point + 32 + 2 * k, 2);
+				if (const float own = Wounds::FromHalf(half); own > weight) {
+					weight = own;
+					most = point[40 + k];
+				}
+			}
+			if (static_cast<std::uint32_t>(most) >= skin->skinData->bones || !skin->bones[most]) {
+				return false;
+			}
+			const auto& to = skin->skinData->boneData[most].skinToBone;
+			a_bone.reset(skin->bones[most]);
+			a_spot = to * at;
+			a_out = to.rotate * out;
+			return true;
 		}
 
 		// Swollen, without holes: the steps after those of the wounds
@@ -1138,6 +1193,10 @@ namespace
 				}
 				if (ours && ours->flesh) {
 					Tell(a_geometry);
+					if (!ours->poses.empty()) {
+						const auto camera = RE::PlayerCamera::GetSingleton();
+						a_geometry->SetAppCulled(camera && camera->cameraRoot && camera->cameraRoot->world.translate.GetDistance(a_geometry->worldBound.center) > 1800.0f);  // about 25 meters
+					}
 				}
 				if (now && !IsDirt(a_geometry) && !(ours && ours->flesh) && (ours ? ours->step : 0) != (IsSwell(a_step) || a_isSkin(a_geometry) ? a_step : 0)) {
 					skins.push_back(a_geometry);
@@ -1155,6 +1214,7 @@ namespace
 				if (a_step == 0 || (!IsSwell(a_step) && !a_isSkin(geometry))) {
 					skin->skinPartition = whole;
 					Fill(geometry, nullptr);
+					Fill(geometry, nullptr, true);
 				} else if (IsSwell(a_step)) {
 					if (geometry->AsDynamicTriShape()) {
 						continue;
@@ -1162,6 +1222,7 @@ namespace
 					if (const auto cut = Get(whole, a_step, geometry->name.c_str(), skin)) {  // the clothes too, or the belly would come through
 						skin->skinPartition = cut->skin;
 						Fill(geometry, nullptr);
+						Fill(geometry, nullptr, true);
 					}
 				} else if (!geometry->AsDynamicTriShape()) {
 					if (ours && IsSwell(ours->step)) {
@@ -1172,6 +1233,28 @@ namespace
 					}  // the face is dynamic: the game rewrites its points itself
 					if (const auto cut = Get(whole, a_step, geometry->name.c_str(), skin); cut && Fill(geometry, cut->flesh)) {
 						skin->skinPartition = cut->skin;
+						Fill(geometry, cut->maggots, true);
+					}
+				}
+			}
+		}
+
+		// They crawl: all of those that are the same take their next pose at once
+		static void Crawl(float a_delta)
+		{
+			static float clock = 0.0f;
+			constexpr float kPace = 10.0f;  // poses a second
+			const int before = static_cast<int>(clock * kPace);
+			clock = std::fmod(clock + std::clamp(a_delta, 0.0f, 0.2f), Maggots::kPoses * 100 / kPace);
+			const int now = static_cast<int>(clock * kPace);
+			if (now == before) {
+				return;
+			}
+			const std::scoped_lock guard{ graveLock };
+			for (const auto ours : made) {
+				if (!ours->poses.empty()) {
+					for (auto& shape : const_cast<Ours*>(ours)->shapes) {
+						shape.vertexBuffer = ours->poses[now % ours->poses.size()];
 					}
 				}
 			}
@@ -1193,7 +1276,7 @@ namespace
 			swept = time;
 			std::erase_if(cuts, [&](auto& a_pair) {
 				auto& cut = a_pair.second;
-				return !cut.job.valid() && time - cut.used > 60s && (!cut.skin || (cut.skin->GetRefCount() == 1 && (!cut.flesh || cut.flesh->GetRefCount() == 1)));
+				return !cut.job.valid() && time - cut.used > 60s && (!cut.skin || (cut.skin->GetRefCount() == 1 && (!cut.flesh || cut.flesh->GetRefCount() == 1) && (!cut.maggots || cut.maggots->GetRefCount() == 1)));
 			});
 			std::vector<Ours*> free;
 			{
@@ -1234,17 +1317,24 @@ namespace
 			std::vector<std::vector<std::uint16_t>> numbers;
 			std::vector<std::vector<float>>         weights;
 			std::vector<std::vector<std::uint8_t>>  palettes;
+			std::vector<RE::ID3D11Buffer*>          poses;  // of maggots: the same points, a moment later. The first is the one of the shapes
 		};
 		static_assert(offsetof(Ours, partitions) == 0x18 && offsetof(Ours, whole) == 0x28);
 
-		using Pair = std::pair<RE::NiSkinPartition*, RE::NiSkinPartition*>;
+		struct Set3
+		{
+			RE::NiSkinPartition* skin = nullptr;
+			RE::NiSkinPartition* flesh = nullptr;
+			RE::NiSkinPartition* maggots = nullptr;
+		};
 
 		struct Cut
 		{
 			RE::NiPointer<RE::NiSkinPartition>    whole;
 			RE::NiPointer<RE::NiSkinPartition>    skin;
 			RE::NiPointer<RE::NiSkinPartition>    flesh;
-			std::future<Pair>                     job;
+			RE::NiPointer<RE::NiSkinPartition>    maggots;
+			std::future<Set3>                     job;
 			std::string                           name;
 			std::chrono::steady_clock::time_point used;
 			bool                                  failed = false;
@@ -1313,6 +1403,14 @@ namespace
 
 		static void Free(Ours* a_ours)
 		{
+			if (!a_ours->poses.empty()) {
+				for (auto& shape : a_ours->shapes) {
+					shape.vertexBuffer = a_ours->poses[0];
+				}
+				for (std::size_t i = 1; i < a_ours->poses.size(); ++i) {
+					reinterpret_cast<REX::W32::ID3D11Buffer*>(a_ours->poses[i])->Release();
+				}
+			}
 			for (const auto& shape : a_ours->shapes) {
 				for (const auto buffer : { shape.vertexBuffer, shape.indexBuffer }) {
 					if (buffer) {
@@ -1385,7 +1483,7 @@ namespace
 		}
 
 		// Flesh: the desc is that of LVX_Wound.nif
-		static RE::NiSkinPartition* Make(RE::NiSkinPartition* a_whole, int a_step, Wounds::Shape&& a_shape, const RE::BSGraphics::VertexDesc* a_flesh)
+		static RE::NiSkinPartition* Make(RE::NiSkinPartition* a_whole, int a_step, Wounds::Shape&& a_shape, const RE::BSGraphics::VertexDesc* a_flesh, const std::vector<std::vector<std::uint8_t>>& a_poses = {})
 		{
 			const auto  count = a_whole->numPartitions;
 			auto        desc = a_flesh ? *a_flesh : a_whole->partitions[0].vertexDesc;
@@ -1476,6 +1574,13 @@ namespace
 					to.vertexMap = ours->numbers.emplace_back(std::move(used)).data();
 				}
 			}
+			for (std::size_t i = 0; good && i < a_poses.size(); ++i) {
+				const auto pose = i ? Buffer(a_poses[i].data(), a_poses[i].size(), 1) : points;
+				if (!pose) {
+					break;  // then it moves less
+				}
+				ours->poses.push_back(pose);
+			}
 			if (!good) {
 				Free(ours);
 				return nullptr;
@@ -1494,10 +1599,10 @@ namespace
 		}
 
 		// The flesh hangs on the same bones as the skin it lies in. Null takes it away
-		bool Fill(RE::BSGeometry* a_skin, const RE::NiPointer<RE::NiSkinPartition>& a_flesh)
+		bool Fill(RE::BSGeometry* a_skin, const RE::NiPointer<RE::NiSkinPartition>& a_flesh, bool a_maggots = false)
 		{
 			const auto        parent = a_skin->parent;
-			const std::string name = fmt::format("LVX_Wound {}", a_skin->name.c_str() ? a_skin->name.c_str() : "");
+			const std::string name = fmt::format("{} {}", a_maggots ? "LVX_Maggots" : "LVX_Wound", a_skin->name.c_str() ? a_skin->name.c_str() : "");
 			if (!parent) {
 				return !a_flesh;
 			}
@@ -1521,7 +1626,7 @@ namespace
 			}
 			const auto from = a_skin->GetGeometryRuntimeData().skinInstance.get();
 			const auto skin = CopyOf(from);
-			RE::NiPointer<RE::NiAVObject> copy(skin && original ? original->Clone() : nullptr);
+			RE::NiPointer<RE::NiAVObject> copy(skin && (a_maggots ? swarm : original) ? (a_maggots ? swarm : original)->Clone() : nullptr);
 			RE::BSGeometry*               shape = nullptr;
 			if (copy) {
 				RE::BSVisit::TraverseScenegraphGeometries(copy.get(), [&](RE::BSGeometry* a_geometry) {
@@ -1557,7 +1662,7 @@ namespace
 			}
 			shader->fadeNode = fade;
 			shader->alpha = body->alpha;
-			SKSE::log::info("Wounds: flesh in {}, fade {}, flags {:X}", a_skin->name.c_str() ? a_skin->name.c_str() : "", fade ? fade->GetRuntimeData().currentFade : -1.0f, static_cast<std::uint32_t>(shape->GetFlags().underlying()));
+			SKSE::log::info("Wounds: {} in {}, fade {}, flags {:X}", a_maggots ? "maggots" : "flesh", a_skin->name.c_str() ? a_skin->name.c_str() : "", fade ? fade->GetRuntimeData().currentFade : -1.0f, static_cast<std::uint32_t>(shape->GetFlags().underlying()));
 			parent->AttachChild(shape, true);
 			return true;
 		}
@@ -1629,6 +1734,10 @@ namespace
 					});
 				}
 				missing = !original || desc.GetSize() != Wounds::kFleshStride;
+				if (settings.maggots > 0.0f) {
+					const auto result = RE::BSModelDB::Demand("Effects\\LVX_Maggots.nif", swarm, RE::BSModelDB::DBTraits::ArgsType{});
+					SKSE::log::info("Maggot mesh: {} (code {})", swarm ? "ready" : "missing", static_cast<int>(result));
+				}
 				SKSE::log::info("Flesh mesh: {} (code {}), {} bytes a point", missing ? "missing" : "ready", static_cast<int>(error), desc.GetSize());
 			}
 			return !missing;
@@ -1718,13 +1827,13 @@ namespace
 						cut.failed = true;  // hair, hats, boots
 						return nullptr;
 					}
-					cut.job = std::async(std::launch::async, [shape = std::move(shape), bones = std::move(bones), frame = FrameOf(a_skin), layout, whole = a_whole.get(), a_step, amount = settings.swell * static_cast<float>((a_step & 15) - kSwell + 1) / kSwellSteps]() mutable -> Pair {
-						return { Wounds::Swell(shape, layout, bones, amount, [&](const Wounds::Vec& a_place) { return Paint::SwellAt(frame(a_place)); }) > 0.02f ? Make(whole, a_step, std::move(shape), nullptr) : nullptr, nullptr };
+					cut.job = std::async(std::launch::async, [shape = std::move(shape), bones = std::move(bones), frame = FrameOf(a_skin), layout, whole = a_whole.get(), a_step, amount = settings.swell * static_cast<float>((a_step & 15) - kSwell + 1) / kSwellSteps]() mutable -> Set3 {
+						return Set3{ Wounds::Swell(shape, layout, bones, amount, [&](const Wounds::Vec& a_place) { return Paint::SwellAt(frame(a_place)); }) > 0.02f ? Make(whole, a_step, std::move(shape), nullptr) : nullptr, nullptr };
 					});
 					return nullptr;
 				}
 				const int   step = a_step & 15;
-				const int   holes = a_step >> 7;
+				const int   holes = a_step >> 7 & 3;
 				// How much of the skin opens up in the end
 				const float most = holes == 1 ? 0.965f : holes == 2 ? 0.94f : 0.88f;
 				const int   pattern = a_step >> 4 & 7;
@@ -1736,16 +1845,27 @@ namespace
 				// Red at first, then dark
 				const auto  tint = dry ? Wounds::Vec{ 0.46f, 0.43f, 0.34f } : Wounds::Vec{ std::lerp(0.95f, 0.60f, grown), std::lerp(0.90f, 0.50f, grown), std::lerp(0.90f, 0.46f, grown) };
 				// The cut keeps the whole mesh alive until this is done
-				cut.job = std::async(std::launch::async, [shape = std::move(shape), layout, whole = a_whole.get(), a_step, field, tint, choice, desc = desc, edge = std::lerp(0.985f, most, grown), depth = settings.woundDepth * std::lerp(0.4f, 1.0f, grown)]() mutable -> Pair {
+				cut.job = std::async(std::launch::async, [shape = std::move(shape), layout, whole = a_whole.get(), a_step, field, tint, choice, desc = desc, edge = std::lerp(0.985f, most, grown), depth = settings.woundDepth * std::lerp(0.4f, 1.0f, grown)]() mutable -> Set3 {
+					const bool    minor = (a_step & kSwarm) && Maggots::Area(shape, layout.stride) < 4000.0f;  // hands and feet
 					Wounds::Shape inner;
 					if (Wounds::Sink(shape, inner, layout, field, edge, depth, 45.0f, tint, choice) == 0) {
 						return {};
 					}
-					const Pair made{ Make(whole, a_step, std::move(shape), nullptr), Make(whole, a_step, std::move(inner), &desc) };
-					if (made.first && made.second) {
+					Maggots::Swarm crowd;
+					if (a_step & kSwarm) {
+						// They grow in number while the flesh gives way
+						static constexpr std::array<float, kSteps + 1> much{ 0.0f, 0.0f, 0.0f, 0.25f, 0.5f, 0.8f, 0.6f };
+						const float share = minor ? 0.5f : 1.0f;
+						crowd = Maggots::Make(inner, much[(std::min)(a_step & 15, kSteps)] * share, static_cast<int>(260 * share), static_cast<std::uint32_t>(a_step >> 4));
+					}
+					Set3 made{ Make(whole, a_step, std::move(shape), nullptr), Make(whole, a_step, std::move(inner), &desc) };
+					if (made.skin && made.flesh) {
+						if (crowd.count) {
+							made.maggots = Make(whole, a_step, std::move(crowd.shape), &desc, crowd.poses);
+						}
 						return made;
 					}
-					for (const auto half : { made.first, made.second }) {
+					for (const auto half : { made.skin, made.flesh }) {
 						if (half) {
 							Free(reinterpret_cast<Ours*>(half));
 						}
@@ -1764,13 +1884,18 @@ namespace
 		static void Finish(Cut& cut, int a_step)
 		{
 			const auto made = cut.job.get();
-			cut.skin.reset(made.first);
-			cut.flesh.reset(made.second);
+			cut.skin.reset(made.skin);
+			cut.flesh.reset(made.flesh);
+			cut.maggots.reset(made.maggots);
 			cut.failed = !cut.skin;
+			if (cut.maggots) {
+				SKSE::log::info("Maggots: {} in {}, {} poses", cut.maggots->vertexCount / Maggots::kPoints, cut.name, reinterpret_cast<const Ours*>(cut.maggots.get())->poses.size());
+			}
 			SKSE::log::info("Wounds: {} {} step {}, pattern {}, {} points of {}, {} of flesh", cut.name, IsSwell(a_step) ? "swollen" : "holes", a_step & 15, a_step >> 4 & 7, cut.skin ? cut.skin->vertexCount : 0, cut.whole->vertexCount, cut.flesh ? cut.flesh->vertexCount : 0);
 		}
 
 		RE::NiPointer<RE::NiNode>                                                              original;
+		RE::NiPointer<RE::NiNode>                                                              swarm;  // the same with the look of maggots
 		RE::BSGraphics::VertexDesc                                                             desc{};
 		bool                                                                                   missing = false;
 		std::map<std::pair<RE::NiSkinPartition*, int>, Cut>                                    cuts;
@@ -1781,6 +1906,290 @@ namespace
 		static inline auto& grave = *new std::vector<std::pair<Ours*, std::chrono::steady_clock::time_point>>;
 	};
 	auto& carver = *new Flesh;  // never deleted, as the game is gone before we are
+
+	// ---------- Flies ----------
+	// One mesh for each body, with a point for each fly that is moved every frame. They circle above the body, dart about, and sit
+	// down in its wounds. It belongs to the mod alone, as the stains do, and is never saved
+	class Flies
+	{
+	public:
+		static constexpr int kMost = 20;
+
+		// Called every second. A number of 0 sends them away
+		void Show(RE::Actor* a_actor, int a_count)
+		{
+			const auto id = a_actor->GetFormID();
+			auto       it = all.find(id);
+			if (it == all.end()) {
+				if (a_count <= 0 || Far(a_actor->GetPosition()) > kSeen) {
+					return;
+				}
+				it = all.try_emplace(id).first;
+			}
+			auto& swarm = it->second;
+			if (swarm.count != a_count) {
+				SKSE::log::info("[{:08X}] {}: {} flies", id, a_actor->GetName(), a_count);
+			}
+			swarm.count = (std::min)(a_count, kMost);
+			swarm.body = a_actor->CreateRefHandle();
+			if (a_count <= 0) {
+				Clear(id);
+				return;
+			}
+			if (swarm.waiting || missing || (swarm.model && swarm.model->parent)) {
+				return;
+			}
+			swarm.waiting = true;
+			SKSE::GetTaskInterface()->AddTask([this, id] {
+				const std::scoped_lock guard{ lock };
+				if (const auto known = all.find(id); known != all.end()) {
+					known->second.waiting = false;
+					Start(known->second);
+				}
+			});
+		}
+
+		void Clear(RE::FormID a_id)
+		{
+			if (const auto it = all.find(a_id); it != all.end()) {
+				Detach(it->second.model);
+				all.erase(it);
+			}
+		}
+
+		void Forget()
+		{
+			for (auto& [id, swarm] : all) {
+				Detach(swarm.model);
+			}
+			all.clear();
+		}
+
+		void Update(float a_delta)
+		{
+			const float delta = std::clamp(a_delta, 0.0f, 0.1f);
+			if (delta <= 0.0f) {
+				return;
+			}
+			const auto player = RE::PlayerCharacter::GetSingleton();
+			for (auto& [id, swarm] : all) {
+				const auto ref = swarm.body.get();
+				const auto body = ref ? ref->Get3D() : nullptr;
+				const auto root = swarm.model ? swarm.model->AsNode() : nullptr;
+				if (!body || !root || !root->parent) {
+					continue;
+				}
+				const auto center = body->worldBound.center;
+				const bool hidden = Far(center) > kSeen;
+				root->SetAppCulled(hidden);
+				if (hidden) {
+					continue;
+				}
+				// They are off as soon as someone comes close
+				const bool close = player && player->GetPosition().GetDistance(center) < 110.0f;
+				const bool scared = close && !swarm.close;
+				swarm.close = close;
+				for (int i = 0; i < kMost; ++i) {
+					if (swarm.bones[i]) {
+						if (i < swarm.count) {
+							Move(swarm.flies[i], body, center, delta, scared);
+							Place(*swarm.bones[i], swarm.flies[i], swarm.origin);
+						} else {
+							swarm.bones[i]->local.scale = 0.001f;
+						}
+					}
+				}
+				RE::NiUpdateData update{};
+				update.flags = RE::NiUpdateData::Flag::kDirty;
+				root->Update(update);
+			}
+		}
+
+	private:
+		static constexpr float kSeen = 1500.0f;  // about 20 meters
+
+		struct Fly
+		{
+			RE::NiPoint3                at;
+			RE::NiPoint3                way{ 0.0f, 1.0f, 0.0f };  // units a second
+			RE::NiPoint3                goal;
+			RE::NiPoint3                up{ 0.0f, 0.0f, 1.0f };
+			RE::NiPointer<RE::NiAVObject> bone;  // what it sits on or flies to
+			RE::NiPoint3                spot;   // where, as the bone sees it
+			RE::NiPoint3                out;    // and which way is up there
+			float                       wait = 0.0f;
+			float                       turn = 0.0f;
+			float                       size = 1.0f;
+			bool                        sits = false;
+			bool                        flap = false;
+		};
+
+		struct Swarm
+		{
+			RE::NiPointer<RE::NiAVObject>   model;
+			std::array<RE::NiAVObject*, kMost> bones{};  // of the model
+			std::array<Fly, kMost>          flies;
+			RE::NiPoint3                    origin;
+			RE::ObjectRefHandle             body;
+			int                             count = 0;
+			bool                            waiting = false;
+			bool                            close = false;
+		};
+
+		static float Far(const RE::NiPoint3& a_place)
+		{
+			const auto camera = RE::PlayerCamera::GetSingleton();
+			return camera && camera->cameraRoot ? camera->cameraRoot->world.translate.GetDistance(a_place) : 0.0f;
+		}
+
+		float Roll(float a_low, float a_high)
+		{
+			return a_low + (a_high - a_low) * static_cast<float>(random() % 65521u) / 65520.0f;
+		}
+
+		static void Detach(const RE::NiPointer<RE::NiAVObject>& a_model)
+		{
+			if (a_model) {
+				SKSE::GetTaskInterface()->AddTask([a_model] {
+					if (a_model->parent) {
+						a_model->parent->DetachChild(a_model.get());
+					}
+				});
+			}
+		}
+
+		static RE::NiPoint3 Unit(const RE::NiPoint3& a_way, const RE::NiPoint3& a_else)
+		{
+			const float length = a_way.Length();
+			return length > 1e-4f ? a_way / length : a_else;
+		}
+
+		void Start(Swarm& a_swarm)
+		{
+			const auto ref = a_swarm.body.get();
+			const auto body = ref && ref->Is3DLoaded() ? ref->Get3D() : nullptr;
+			const auto scene = body ? body->parent : nullptr;
+			if (!scene) {
+				return;
+			}
+			if (!original) {
+				const auto error = RE::BSModelDB::Demand("Effects\\LVX_Flies.nif", original, RE::BSModelDB::DBTraits::ArgsType{});
+				SKSE::log::info("Fly mesh: {} (code {})", original ? "ready" : "missing", static_cast<int>(error));
+				if (!original) {
+					missing = true;
+					return;
+				}
+			}
+			a_swarm.model.reset(original->Clone());
+			const auto root = a_swarm.model ? a_swarm.model->AsNode() : nullptr;
+			if (!root) {
+				return;
+			}
+			a_swarm.origin = body->worldBound.center;
+			for (int i = 0; i < kMost; ++i) {
+				a_swarm.bones[i] = root->GetObjectByName(fmt::format("LVX_Fly{}", i));
+				auto& fly = a_swarm.flies[i];
+				fly = {};
+				fly.at = a_swarm.origin + RE::NiPoint3{ Roll(-40.0f, 40.0f), Roll(-40.0f, 40.0f), Roll(20.0f, 70.0f) };
+				fly.goal = fly.at;
+				fly.size = Roll(0.85f, 1.15f);
+				if (a_swarm.bones[i]) {
+					Place(*a_swarm.bones[i], fly, a_swarm.origin);
+				}
+			}
+			RE::NiTransform place;
+			place.translate = a_swarm.origin;
+			root->local = scene->world.Invert() * place;
+			root->GetFlags().set(RE::NiAVObject::Flag::kAlwaysDraw, RE::NiAVObject::Flag::kIgnoreFade);
+			if (const auto fade = root->AsFadeNode()) {
+				fade->GetRuntimeData().currentFade = 1.0f;
+			}
+			scene->AttachChild(root, false);
+			RE::NiUpdateData update{};
+			update.flags = RE::NiUpdateData::Flag::kDirty;
+			root->Update(update);
+		}
+
+		void Move(Fly& a_fly, RE::NiAVObject* a_body, const RE::NiPoint3& a_center, float a_delta, bool a_scared)
+		{
+			a_fly.wait -= a_delta;
+			a_fly.flap = !a_fly.flap;
+			if (a_fly.sits) {
+				const auto now = a_fly.bone->world * a_fly.spot;
+				const bool pulled = now.GetDistance(a_fly.at) > 60.0f * a_delta + 0.5f;  // the body is being moved
+				a_fly.at = now;
+				a_fly.up = Unit(a_fly.bone->world.rotate * a_fly.out, a_fly.up);
+				if (random() % 1000 < 1000 * a_delta) {
+					a_fly.turn += Roll(-0.9f, 0.9f);  // it looks around
+				}
+				if (a_fly.wait > 0.0f && !a_scared && !pulled) {
+					return;
+				}
+				a_fly.sits = false;
+				a_fly.bone = nullptr;
+				a_fly.way = a_fly.up * 90.0f;
+				a_fly.goal = a_fly.at + a_fly.up * 25.0f + RE::NiPoint3{ Roll(-25.0f, 25.0f), Roll(-25.0f, 25.0f), 15.0f };
+				a_fly.wait = 0.35f;
+			}
+			if (a_fly.bone) {
+				a_fly.goal = a_fly.bone->world * a_fly.spot;
+				if (a_fly.at.GetDistance(a_fly.goal) < 2.5f) {
+					a_fly.sits = true;
+					a_fly.at = a_fly.goal;
+					a_fly.turn = Roll(0.0f, 6.28f);
+					a_fly.wait = Roll(1.5f, 9.0f);
+					return;
+				}
+				if (a_fly.wait <= 0.0f) {
+					a_fly.bone = nullptr;
+				}
+			}
+			if (!a_fly.bone && a_fly.wait <= 0.0f) {
+				if (random() % 7 == 0 && Flesh::SpotIn(a_body, random, a_fly.bone, a_fly.spot, a_fly.out)) {
+					a_fly.wait = 3.0f;  // to get there
+				} else {
+					const float angle = Roll(0.0f, 6.28f);
+					const float reach = Roll(8.0f, 50.0f);
+					a_fly.goal = a_center + RE::NiPoint3{ std::cos(angle) * reach, std::sin(angle) * reach, Roll(10.0f, 55.0f) };
+					a_fly.wait = Roll(0.15f, 0.7f);
+				}
+			}
+			const auto  way = a_fly.goal - a_fly.at;
+			const float length = way.Length();
+			const float speed = a_fly.bone ? std::clamp(length * 5.0f, 18.0f, 110.0f) : std::clamp(length * 5.0f, 25.0f, 130.0f);
+			const float turn = 1.0f - std::exp((a_fly.bone && length < 20.0f ? -16.0f : -7.0f) * a_delta);
+			a_fly.way += (Unit(way, { 0.0f, 0.0f, 1.0f }) * speed - a_fly.way) * turn;
+			a_fly.at += a_fly.way * a_delta;
+		}
+
+		static void Place(RE::NiAVObject& a_bone, const Fly& a_fly, const RE::NiPoint3& a_origin)
+		{
+			RE::NiPoint3 ahead;
+			RE::NiPoint3 up = a_fly.up;
+			if (a_fly.sits) {
+				const auto side = Unit(up.Cross({ 0.31f, 0.52f, 0.79f }), { 1.0f, 0.0f, 0.0f });
+				ahead = side * std::cos(a_fly.turn) + up.Cross(side) * std::sin(a_fly.turn);
+			} else {
+				ahead = Unit({ a_fly.way.x, a_fly.way.y, a_fly.way.z * 0.4f }, { 0.0f, 1.0f, 0.0f });
+				up = { a_fly.flap ? 0.5f * ahead.y : -0.5f * ahead.y, a_fly.flap ? -0.5f * ahead.x : 0.5f * ahead.x, 1.0f };  // it shakes, as the wings beat
+			}
+			const auto right = Unit(ahead.Cross(up), { 1.0f, 0.0f, 0.0f });
+			const auto top = right.Cross(ahead);
+			auto&      turn = a_bone.local.rotate;
+			for (int i = 0; i < 3; ++i) {
+				turn.entry[i][0] = (&right.x)[i];
+				turn.entry[i][1] = (&ahead.x)[i];
+				turn.entry[i][2] = (&top.x)[i];
+			}
+			a_bone.local.translate = a_fly.at - a_origin;
+			a_bone.local.scale = a_fly.size;
+		}
+
+		RE::NiPointer<RE::NiNode>             original;
+		std::unordered_map<RE::FormID, Swarm> all;
+		std::minstd_rand                      random{ 5 };
+		bool                                  missing = false;
+	} flies;
 
 	// ---------- The paint of a dead body ----------
 	// Drawn for each mesh in the background, so that it runs on over the edges of the texture, from the body to the hands, feet and head
@@ -2381,7 +2790,7 @@ namespace
 			const float grown = std::clamp((a_clock - settings.rotStart) / (std::max)(0.1f, settings.rotFull - settings.rotStart), 0.0f, 1.0f);
 			int         step = 0;
 			if (rots) {
-				step = Flesh::Code(dry ? Flesh::kSteps + 1 : 1 + static_cast<int>(grown * (Flesh::kSteps - 1) + 0.01f), skin.body);
+				step = Flesh::Code(dry ? Flesh::kSteps + 1 : 1 + static_cast<int>(grown * (Flesh::kSteps - 1) + 0.01f), skin.body, infested.contains(skin.body));
 			} else if (bloats && settings.swell > 0.0f) {
 				// It swells up, and goes down again before the flesh gives way
 				const float up = (a_clock - settings.bloatStart) / (settings.bloatFull - settings.bloatStart);
@@ -2393,6 +2802,14 @@ namespace
 			}
 			if (!rest) {
 				carver.Set(a_ref->Get3D(), step, &IsSkin);
+			}
+		}
+
+		// Flies laid their eggs in it, or the cold killed what came of them
+		void Infest(RE::FormID a_body, bool a_has)
+		{
+			if (a_has ? infested.insert(a_body).second : infested.erase(a_body) > 0) {
+				SKSE::log::info("[{:08X}] {}", a_body, a_has ? "flies can reach it: maggots once it rots, if it has open wounds" : "no maggots here");
 			}
 		}
 
@@ -2417,6 +2834,7 @@ namespace
 		void Update(float a_delta)
 		{
 			carver.Update();
+			carver.Crawl(a_delta);
 			painter.Update();
 			for (auto& [id, skin] : skins) {
 				// Every frame, or the glow shows for a moment
@@ -2851,6 +3269,7 @@ namespace
 		RE::BGSKeyword*                      npc = nullptr;
 		RE::BGSKeyword*                      beast = nullptr;
 		std::unordered_map<RE::FormID, Skin> skins;
+		std::unordered_set<RE::FormID>       infested;  // bodies with maggots
 	} people;
 
 	// ---------- Severed limbs ----------
@@ -3724,6 +4143,7 @@ namespace
 		const char* why = "";
 		std::uint32_t floor = 0;     // material it lies on, for the log
 		float         fire = 1e6f;  // distance of the nearest one
+		float         flies = 0.0f;  // the chance that they find a body here, 0 to 1
 	};
 
 	class Surroundings
@@ -3827,6 +4247,10 @@ namespace
 			const auto center = model->worldBound.center;  // a dragged body can be far from where it is on paper
 			Place      place;
 			place.floor = static_cast<std::uint32_t>(Floor(cell, center));
+			place.flies = cell->IsInteriorCell() ? 0.3f : 0.85f;  // they find fewer of the bodies inside
+			if (IsSnow(static_cast<RE::MATERIAL_ID>(place.floor))) {
+				place.flies = 0.0f;
+			}
 			// From the body's edge, not its middle
 			for (const auto& fire : fires) {
 				place.fire = (std::min)(place.fire, (std::max)(0.0f, fire.GetDistance(center) - model->worldBound.radius));
@@ -3871,6 +4295,7 @@ namespace
 			} else if (white >= 5) {
 				place.rate = settings.snowyLand + extra;
 				place.lasting = settings.snowyLand;
+				place.flies = 0.0f;
 				place.why = snowing ? "in snowy land, snowing" : "in snowy land";
 			} else if (snowing) {
 				place.rate = settings.snowfallOnly;
@@ -4208,6 +4633,17 @@ namespace
 		}
 		frost.Set(a_actor, a_body.frost, first || hours > 0.25f);
 		if (a_body.person) {
+			people.Infest(a_actor->GetFormID(), a_body.frost < settings.lightFrost && Flesh::IsFound(a_actor->GetFormID(), place.flies * settings.maggots));
+			{
+				// They come before the maggots do, and leave when it is dry. None in the cold, at night or in the rain
+				const auto  calendar = RE::Calendar::GetSingleton();
+				const auto  sky = RE::Sky::GetSingleton();
+				const auto  cell = a_actor->GetParentCell();
+				const float hour = calendar ? calendar->GetHour() : 12.0f;
+				const bool  out = (cell && cell->IsInteriorCell()) || (hour >= 6.0f && hour < 20.0f && !(sky && sky->IsRaining()));
+				const bool  here = out && a_body.frost < settings.lightFrost && a_body.clock >= settings.bloatStart && a_body.clock < settings.draugr && Flesh::IsFound(a_actor->GetFormID(), place.flies * settings.flies);
+				flies.Show(a_actor, !here ? 0 : a_body.clock < settings.rotStart ? 7 : 14 + static_cast<int>(a_actor->GetFormID() % 7));
+			}
 			people.Set(a_actor, a_body.clock, first || hours > 0.25f, a_body.beast);
 			if (const auto shape = people.ShapeAt(a_body.clock, a_body.beast); first || shape != a_body.shape) {
 				a_body.shape = shape;
@@ -4419,6 +4855,7 @@ namespace
 		a_body.leaked = 0.0f;
 		frost.Clear(id);
 		stains.Clear(id);
+		flies.Clear(id);
 		a_body.stage = Stage::kLimp;
 		if (a_body.raised && a_actor->Is3DLoaded()) {
 			Apply(a_actor, a_body, false);
@@ -4485,6 +4922,7 @@ namespace
 					SKSE::log::info("[{:08X}] {}: alive again at {:.1f} hours, life state {}, commanded {}", id, actor->GetName(), body.clock, static_cast<int>(actor->AsActorState()->GetLifeState()), actor->IsCommandedActor());
 					Release(actor.get(), known->second);
 					stains.Clear(id);
+					flies.Clear(id);
 					bodies.erase(known);
 				} else if (settings.raisedRot && !IsDead(*actor) && !surroundings.Spared(actor.get()) && IsRaised(actor.get()) && people.Is(actor.get()) && !people.IsBeast(actor.get())) {
 					// Raised while fresh, and UndeadFX has made it a dried body or a skeleton. It gets ours of the same kind instead
@@ -4517,6 +4955,7 @@ namespace
 				SKSE::log::info("[{:08X}] {}: died again, starts over", id, actor->GetName());
 				Release(actor.get(), known->second);
 				stains.Clear(id);
+				flies.Clear(id);
 			}
 			Body body;
 			body.race = race;
@@ -4549,6 +4988,7 @@ namespace
 		frost.Forget();
 		people.Forget();
 		stains.Forget();
+		flies.Forget();
 		limbs.Forget();
 		pieces.Forget();
 	}
@@ -4680,6 +5120,7 @@ namespace
 			}
 			frost.Update(a_delta);
 			people.Update(a_delta);
+			flies.Update(a_delta);
 			painting = (std::max)(painting, std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - paints).count());
 			static float look = 0.0f;
 			static float tick = 0.0f;
@@ -4715,6 +5156,7 @@ namespace
 					body.raised = false;
 					body.settle = 1.0f;
 					stains.Clear(id);
+					flies.Clear(id);
 					continue;
 				}
 				if (!IsDead(*actor)) {
@@ -4739,6 +5181,7 @@ namespace
 				}
 				if (actor->GetActorRuntimeData().criticalStage != RE::ACTOR_CRITICAL_STAGE::kNone) {
 					people.Clear(id);
+					flies.Clear(id);
 					frost.Clear(id);  // only bones or ash are left, and the body itself is hidden
 					continue;
 				}

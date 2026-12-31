@@ -1,5 +1,5 @@
-// A small square that lends its material to the flesh in the wounds: the plugin gives it other points and bones. Made from fluidmesh.js: node woundmesh.js out.nif
-const fs=require('fs');const B=2,V=2,HALF=4,OUT=process.argv[2];
+// A small square that lends its material to the flesh in the wounds: the plugin gives it other points and bones. Made from fluidmesh.js: node woundmesh.js out.nif [color.dds normal.dds]
+const fs=require('fs');const B=2,V=2,HALF=4,OUT=process.argv[2],[,,,COLOR='textures\\clutter\\bones\\bloodybones.dds',NORMAL='textures\\clutter\\bones\\bloodybones_n.dds']=process.argv;
 class W{constructor(){this.p=[]}raw(b){this.p.push(b);return this}n(s,f,v){const b=Buffer.alloc(s);b[f](v);return this.raw(b)}u4(...v){v.forEach(x=>this.n(4,'writeUInt32LE',x>>>0));return this}u2(...v){v.forEach(x=>this.n(2,'writeUInt16LE',x));return this}u1(...v){return this.raw(Buffer.from(v))}f(...v){v.forEach(x=>this.n(4,'writeFloatLE',x));return this}str(s){return this.u4(s.length).raw(Buffer.from(s,'latin1'))}get b(){return Buffer.concat(this.p)}}
 const half=v=>{if(!v)return 0;const e=Math.floor(Math.log2(v));if(e<-14)return Math.round(v*2**24);let m=Math.round((v/2**e-1)*1024),x=e+15;if(m===1024){m=0;x++}return x<<10|m};
 const ID=[1,0,0,0,1,0,0,0,1],S=[],si=s=>{let i=S.indexOf(s);if(i<0)i=S.push(s)-1;return i},blocks=[],add=(t,w)=>blocks.push([t,w.b])-1;
@@ -20,9 +20,9 @@ const tris=[];for(let j=0;j<V-1;j++)for(let i=0;i<V-1;i++){const a=j*V+i;tris.pu
 {const vd=new W();for(const v of verts){vd.f(v.x,v.y,0,0).u2(half(v.u),half(v.v)).u1(128,128,255,0).u1(255,128,128,128).u1(255,255,255,255);v.w.forEach(([,k])=>vd.u2(half(k)));vd.u1(...v.w.map(([b])=>b))}
 const w=new W().u4(1,vd.b.length,44).raw(desc()).raw(vd.b).u2(verts.length,tris.length,nB,0,4);for(let i=0;i<nB;i++)w.u2(i);
 w.u1(1);verts.forEach((_,i)=>w.u2(i));w.u1(1);verts.forEach(v=>w.f(...v.w.map(x=>x[1])));w.u1(1);tris.forEach(t=>w.u2(...t));w.u1(1);verts.forEach(v=>w.u1(...v.w.map(x=>x[0])));w.u1(0,0).raw(desc());tris.forEach(t=>w.u2(...t));add('NiSkinPartition',w)}
-// specular, skinned, shadows, colors of its points
-add('BSLightingShaderProperty',new W().u4(0,-1,0,-1,0x82400303,0x8021).f(0,0,1,1).u4(SHAPE+5).f(0,0,0,1).u4(3).f(1,0,70,.8,.66,.6,1.1,.3,2));
-add('BSShaderTextureSet',(()=>{const w=new W().u4(9).str('textures\\clutter\\bones\\bloodybones.dds').str('textures\\clutter\\bones\\bloodybones_n.dds');for(let i=0;i<7;i++)w.u4(0);return w})());
+// specular, skinned, shadows (maggots throw none), colors of its points
+add('BSLightingShaderProperty',new W().u4(0,-1,0,-1,process.argv[3]?0x82400103:0x82400303,0x8021).f(0,0,1,1).u4(SHAPE+5).f(0,0,0,1).u4(3).f(1,0,70,.8,.66,.6,1.1,.3,2));
+add('BSShaderTextureSet',(()=>{const w=new W().u4(9).str(COLOR).str(NORMAL);for(let i=0;i<7;i++)w.u4(0);return w})());
 const types=[...new Set(blocks.map(b=>b[0]))],h=new W().raw(Buffer.from('Gamebryo File Format, Version 20.2.0.7\n')).u4(0x14020007).u1(1).u4(12,blocks.length,100);for(let i=0;i<3;i++)h.u1(1,0);
 h.u2(types.length);types.forEach(t=>h.str(t));blocks.forEach(b=>h.u2(types.indexOf(b[0])));blocks.forEach(b=>h.u4(b[1].length));h.u4(S.length,Math.max(...S.map(s=>s.length)));S.forEach(s=>h.str(s));h.u4(0);
 fs.writeFileSync(OUT,Buffer.concat([h.b,...blocks.map(b=>b[1]),new W().u4(1,0).b]));
