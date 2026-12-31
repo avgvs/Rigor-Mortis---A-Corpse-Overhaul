@@ -123,6 +123,59 @@ namespace Wounds
 		int   minor = 0;    // the count for hands and feet, which are meshes of their own
 	};
 
+	// A wound can't go on in the next mesh, and would end there in a straight line, as if cut with a knife. So it closes a bit before
+	// the ankle, the wrist or the neck, nearer in one place and farther in another. a_last: skin less far gone than this never opens
+	inline void Close(const std::vector<Vec>& a_spots, const std::unordered_map<std::uint64_t, int>& a_edges, std::vector<float>& a_value, const std::function<float(const Vec&)>& a_field, float a_last)
+	{
+		std::unordered_map<std::uint32_t, std::uint32_t> group;
+		const auto                                       top = [&](std::uint32_t i) {
+			group.try_emplace(i, i);
+			while (group[i] != i) {
+				i = group[i];
+			}
+			return i;
+		};
+		for (const auto& [key, uses] : a_edges) {
+			if (uses == 1) {
+				const auto a = top(static_cast<std::uint32_t>(key >> 32));
+				const auto b = top(static_cast<std::uint32_t>(key));
+				group[a] = b;
+			}
+		}
+		std::unordered_map<std::uint32_t, float> around;
+		for (const auto& [key, uses] : a_edges) {
+			if (uses == 1) {
+				const auto way = a_spots[key >> 32] - a_spots[key & 0xFFFFFFFF];
+				around[top(static_cast<std::uint32_t>(key))] += std::sqrt(way.dot(way));
+			}
+		}
+		std::vector<Vec> ends;  // not the small gaps some bodies have
+		std::vector<std::uint32_t> all;
+		for (const auto& entry : group) {
+			all.push_back(entry.first);
+		}
+		for (const auto i : all) {
+			if (around[top(i)] > 10.0f) {
+				ends.push_back(a_spots[i]);
+			}
+		}
+		constexpr float kFar = 7.0f;
+		for (std::size_t i = 0; i < a_spots.size(); ++i) {
+			if (a_value[i] <= a_last) {
+				continue;
+			}
+			float nearest = kFar * kFar;
+			for (const auto& end : ends) {
+				const auto way = a_spots[i] - end;
+				nearest = (std::min)(nearest, way.dot(way));
+			}
+			if (nearest < kFar * kFar) {
+				const float ragged = 1.0f + 4.0f * a_field(a_spots[i] * 3.0f);
+				a_value[i] = (std::min)(a_value[i], a_last + (std::sqrt(nearest) - ragged) * 0.06f);
+			}
+		}
+	}
+
 	// a_edge: skin further gone than this sinks, 0 to 1. a_size: how much of the body one width of the flesh's texture covers.
 	// a_field: how far gone the skin is at a place of the mesh, 0 to 1. a_tint: colors the flesh.
 	// The skin keeps what is outside the wounds, a_flesh gets the inside. Returns how many triangles were cut, 0 = nothing to do
@@ -312,6 +365,7 @@ namespace Wounds
 				value[key >> 32] = value[key & 0xFFFFFFFF] = 0.0f;
 			}
 		}
+		Close(spots, edges, value, a_field, (std::min)(a_choice.last, a_edge));
 		{
 			std::vector<std::uint32_t> group(spots.size());
 			for (std::uint32_t i = 0; i < group.size(); ++i) {

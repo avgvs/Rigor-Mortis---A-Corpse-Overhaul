@@ -1,4 +1,4 @@
-// Rigor Mortis - A Corpse Overhaul (first called Stages of Death). 1.5.1: bodies stiffen with time, freeze on snow and thaw somewhere warm.
+// Rigor Mortis - A Corpse Overhaul (first called Stages of Death). 1.6.0: bodies stiffen with time, freeze on snow and thaw somewhere warm.
 // A ragdoll's joints have a friction limit: the torque below which they do not turn. Raising it makes a body stiff in the
 // pose it lies in, and a hard enough pull still bends it. In rigor mortis, a joint bent far enough gets its own friction
 // back and stays loose. The game makes the joints anew each time a body loads, so only the state of each body is saved.
@@ -37,7 +37,7 @@
 #include "Wounds.h"
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 1, 5, 1, 0 },
+	.Version = REL::Version{ 1, 6, 0, 0 },
 	.Name = "RigorMortis",
 	.Author = "A.V.G.V.S",
 	.RuntimeCompatibility = SKSE::VersionIndependence::AddressLibrary);
@@ -114,6 +114,7 @@ namespace
 		// Keys for testing, off unless they are in the settings file
 		std::uint32_t key = 0;
 		std::uint32_t nextKey = 0;
+		std::uint32_t patternKey = 0;
 		bool          details = false;  // write everything to the log
 	} settings;
 
@@ -1097,8 +1098,11 @@ namespace
 
 		static int PatternOf(RE::FormID a_body)
 		{
-			return static_cast<int>(a_body % kShifts.size());
+			const auto moved = testPatterns.find(a_body);
+			return static_cast<int>((a_body + (moved != testPatterns.end() ? moved->second : 0u)) % kShifts.size());
 		}
+
+		static inline std::unordered_map<RE::FormID, std::uint32_t> testPatterns;  // only for tests: how many patterns on
 
 		// How many holes a body gets: 0 = none, 1 = a few small ones, 2 = some, 3 = many
 		static int HolesOf(RE::FormID a_body)
@@ -3236,7 +3240,7 @@ namespace
 				}
 				copies.push_back({ RE::NiPointer(from), RE::NiPointer(to) });
 				skin->skinData = copies.back().to;
-				SKSE::log::info("[{:08X}] {}: {} fitted to the joints,{}. {} copies", a_actor->GetFormID(), a_actor->GetName(), shape, told, copies.size());
+				SKSE::log::info("[{:08X}] {}: {} fitted to the joints,{}. {} copies, the oldest held by {}", a_actor->GetFormID(), a_actor->GetName(), shape, told, copies.size(), copies.front().to->GetRefCount());
 				return RE::BSVisit::BSVisitControl::kContinue;
 			});
 		}
@@ -3272,6 +3276,9 @@ namespace
 				each(face, true);
 			}
 		}
+
+		// The new body comes a few frames after it is put on. For how many more frames we look out for it
+		static inline std::atomic<int> dressed = 0;
 
 		// Changing clothes rebuilds the model, so not in the middle of our own update
 		void Dress(RE::Actor* a_actor, Shape a_shape) const
@@ -3321,6 +3328,7 @@ namespace
 					}
 					if (!actor->GetWornArmor(body->GetFormID())) {
 						manager->EquipObject(actor, body, nullptr, 1, nullptr, false, true, false, true);
+						dressed = 120;
 						SKSE::log::info("[{:08X}] {} now has the body of a {}{}: {}", actor->GetFormID(), actor->GetName(), kind == kKhajiit ? "Khajiit " : kind == kArgonian ? "Argonian " : kind == kOrc ? "orc " : kind == kElf ? "elf " : "", a_shape == kDraugr ? "draugr" : "skeleton",
 							actor->GetWornArmor(body->GetFormID()) ? "worn" : "NOT worn");
 					}
@@ -5228,11 +5236,74 @@ namespace
 		}
 	}
 
+	// The hour its next stage starts, and 0 after the last one
+	float NextHour(const Body& a_body)
+	{
+		float next = 0.0f;
+		for (const float step : { settings.rigorFull, settings.bloatStart, (settings.bloatStart + settings.bloatFull) * 0.5f, settings.bloatFull, settings.rotStart, (settings.rotStart + settings.rotFull) * 0.5f, settings.rotFull, settings.draugr, settings.skeleton }) {
+			if (step > a_body.clock + 0.01f && step <= LastHour(a_body.person) && (next == 0.0f || step < next)) {
+				next = step;
+			}
+		}
+		return next;
+	}
+
+	// The closest person nearby who was raised from the dead and is on their feet
+	RE::NiPointer<RE::Actor> Thrall()
+	{
+		const auto               player = RE::PlayerCharacter::GetSingleton();
+		const auto               lists = RE::ProcessLists::GetSingleton();
+		RE::NiPointer<RE::Actor> best;
+		float                    least = 3000.0f;
+		if (!player || !lists) {
+			return best;
+		}
+		for (const auto& handle : lists->highActorHandles) {
+			const auto actor = handle.get();
+			if (!actor || actor.get() == player || !actor->Is3DLoaded() || IsDead(*actor) || !IsRaised(actor.get()) || !people.Is(actor.get()) || surroundings.Spared(actor.get())) {
+				continue;
+			}
+			if (const float away = actor->GetPosition().GetDistance(player->GetPosition()); away < least) {
+				least = away;
+				best = actor;
+			}
+		}
+		return best;
+	}
+
+	// For testing, and for pictures: the same key for one who walks. Nothing is shown on the screen, so that it can be recorded
+	void NextStageOf(RE::Actor* a_thrall)
+	{
+		const auto id = a_thrall->GetFormID();
+		auto       it = bodies.find(id);
+		if (it == bodies.end()) {
+			Body body;
+			body.race = a_thrall->GetRace() ? a_thrall->GetRace()->GetFormID() : 0;
+			it = bodies.emplace(id, std::move(body)).first;
+		}
+		auto& body = it->second;
+		if (!body.walks) {
+			Rise(a_thrall, body);
+		}
+		body.person = people.Is(a_thrall);
+		body.clock = NextHour(body);
+		body.loaded = false;  // everything at once
+		people.Infest(id, Flesh::IsFound(id, surroundings.At(a_thrall).flies * settings.maggots));
+		Walk(a_thrall, body);
+		SKSE::log::info("[{:08X}] next stage key: {}, who walks: {}, {:.0f} hours", id, a_thrall->GetName(), StageName(body), body.clock);
+	}
+
 	// For testing: puts the body in the crosshair at the start of its next stage, and after the last one back at the first
 	void NextStage()
 	{
 		const std::scoped_lock guard{ lock };
 		const auto             actor = Target();
+		if (!actor) {
+			if (const auto thrall = Thrall()) {
+				NextStageOf(thrall.get());
+				return;
+			}
+		}
 		const auto             it = actor ? bodies.find(actor->GetFormID()) : bodies.end();
 		if (it == bodies.end()) {
 			RE::DebugNotification(actor ? "Rigor Mortis: not noticed yet, try again in a few seconds" : "Rigor Mortis: look at a dead body first");
@@ -5256,12 +5327,7 @@ namespace
 			SKSE::log::info("[{:08X}] next stage key: {}, {:.1f} hours of frost", actor->GetFormID(), text, body.frost);
 			return;
 		}
-		float next = 0.0f;
-		for (const float step : { settings.rigorFull, settings.bloatStart, (settings.bloatStart + settings.bloatFull) * 0.5f, settings.bloatFull, settings.rotStart, (settings.rotStart + settings.rotFull) * 0.5f, settings.rotFull, settings.draugr, settings.skeleton }) {
-			if (step > body.clock + 0.01f && step <= LastHour(body.person) && (next == 0.0f || step < next)) {
-				next = step;
-			}
-		}
+		const float next = NextHour(body);
 		if (next == 0.0f) {
 			body.leaked = 0.0f;
 			for (auto& [name, joint] : body.joints) {
@@ -5279,6 +5345,54 @@ namespace
 			!body.person ? "" : std::array{ ", no holes", ", few holes", ", some holes", ", many holes" }[Flesh::HolesOf(actor->GetFormID())]);
 		RE::DebugNotification(text.c_str());
 		SKSE::log::info("[{:08X}] next stage key: {}", actor->GetFormID(), text);
+	}
+
+	// For testing, and for pictures: the wounds of the body in the crosshair, or of the closest thrall, open in other places
+	void NextPattern()
+	{
+		const std::scoped_lock   guard{ lock };
+		RE::NiPointer<RE::Actor> actor(Target());
+		if (!actor) {
+			actor = Thrall();
+		}
+		const auto it = actor ? bodies.find(actor->GetFormID()) : bodies.end();
+		if (it == bodies.end()) {
+			RE::DebugNotification("Rigor Mortis: look at a dead body first");
+			return;
+		}
+		auto&      body = it->second;
+		const auto id = actor->GetFormID();
+		++Flesh::testPatterns[id];
+		people.Clear(id);  // the paint has to follow the wounds
+		body.loaded = false;
+		if (body.walks) {
+			Walk(actor.get(), body);
+		} else {
+			Tick(actor.get(), body);
+		}
+		const auto text = fmt::format("{}: wounds {} of {}", actor->GetName(), Flesh::PatternOf(id) + 1, Flesh::kShifts.size());
+		RE::DebugNotification(text.c_str());
+		SKSE::log::info("[{:08X}] next pattern key: {}", id, text);
+	}
+
+	// Right after the game has put new models in place, and before they are drawn for the first time. In the player's update it
+	// would be one frame late, and a skeleton had gaps at its knees in that one
+	void FitNew()
+	{
+		const std::scoped_lock guard{ lock };
+		for (auto& [id, body] : bodies) {
+			if (!body.loaded || body.shape <= People::kOwn) {
+				continue;
+			}
+			const auto actor = RE::TESForm::LookupByID<RE::Actor>(id);
+			if (!actor || !actor->Is3DLoaded() || actor->GetActorRuntimeData().criticalStage != RE::ACTOR_CRITICAL_STAGE::kNone) {
+				continue;
+			}
+			People::HideFlesh(actor, true, body.shape == People::kDraugr || settings.skeletonHair);
+			if (body.shape == People::kSkeleton) {
+				People::FitLimbs(actor);
+			}
+		}
 	}
 
 	struct PlayerUpdate
@@ -5308,6 +5422,10 @@ namespace
 			people.Update(a_delta);
 			flies.Update(a_delta);
 			painting = (std::max)(painting, std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - paints).count());
+			if (People::dressed > 0) {  // every frame, or the new body is seen before it is fitted
+				--People::dressed;
+				SKSE::GetTaskInterface()->AddTask(FitNew);
+			}
 			static float look = 0.0f;
 			static float tick = 0.0f;
 			static float hold = 0.0f;
@@ -5435,6 +5553,9 @@ namespace
 				}
 				if (button && button->GetDevice() == RE::INPUT_DEVICE::kKeyboard && settings.nextKey && button->GetIDCode() == settings.nextKey && button->IsDown()) {
 					SKSE::GetTaskInterface()->AddTask(NextStage);
+				}
+				if (button && button->GetDevice() == RE::INPUT_DEVICE::kKeyboard && settings.patternKey && button->GetIDCode() == settings.patternKey && button->IsDown()) {
+					SKSE::GetTaskInterface()->AddTask(NextPattern);
 				}
 			}
 			return RE::BSEventNotifyControl::kContinue;
@@ -5575,7 +5696,7 @@ namespace
 		case SKSE::MessagingInterface::kInputLoaded:
 			{
 				static KeyHandler keys;
-				if (settings.key || settings.nextKey) {
+				if (settings.key || settings.nextKey || settings.patternKey) {
 					RE::BSInputDeviceManager::GetSingleton()->AddEventSink(&keys);
 				}
 			}
@@ -5626,6 +5747,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 	SKSE::Init(a_skse);
 	settings.key = GetPrivateProfileIntA("Test", "iKey", 0, "Data\\SKSE\\Plugins\\RigorMortis.ini");
 	settings.nextKey = GetPrivateProfileIntA("Test", "iNextStageKey", 0, "Data\\SKSE\\Plugins\\RigorMortis.ini");
+	settings.patternKey = GetPrivateProfileIntA("Test", "iNextPatternKey", 0, "Data\\SKSE\\Plugins\\RigorMortis.ini");
 	LoadSettings();
 	const auto saves = SKSE::GetSerializationInterface();
 	saves->SetUniqueID(kPluginID);

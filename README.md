@@ -7,6 +7,7 @@ Download: [Nexus Mods](https://www.nexusmods.com/skyrimspecialedition/mods/20616
 - Rigor mortis sets in a few hours after death and fades later. Force a stiff joint far enough and it breaks loose for good.
 - Bodies on snow frost over and freeze solid. A frozen body doesn't rot until a fire or a warm room thaws it.
 - People go through every stage, with fluids on the ground and real holes in the flesh. Creatures stiffen and freeze.
+- Maggots crawl in open wounds, and flies buzz around rotting bodies.
 - People raised from the dead stay as rotten as they were, and go on rotting when they fall again.
 - The mod never removes a body, and everything it carries can still be looted.
 - Two speeds, or your own times. Bodies can also stop at the stage you choose.
