@@ -30,6 +30,7 @@
 
 #include <Windows.h>
 
+#include "Light.h"
 #include "Paint.h"
 #include "Tone.h"
 #include "Maggots.h"
@@ -102,6 +103,7 @@ namespace
 		float solidAmount = 0.0f;  // 0 = a frozen body keeps the light frost, and what it wears can still be seen
 		float edge = 0.2f;
 		float brightness = 0.65f;
+		float dimInDark = 1.0f;
 		float tiles = 3.0f;
 		float fade = 3.0f;
 
@@ -202,6 +204,7 @@ namespace
 		number("Look", "fSolidFrost", settings.solidAmount);
 		number("Look", "fFrostEdge", settings.edge);
 		number("Look", "fFrostBrightness", settings.brightness);
+		number("Look", "fDimInDark", settings.dimInDark);
 		number("Look", "fFrostTiles", settings.tiles);
 		number("Look", "fFrostFadeIn", settings.fade);
 		// Each stage has to come after the one before
@@ -530,6 +533,37 @@ namespace
 	// Every shape of a model has room for one layer painted over it, which spells use. The frost goes in there by hand and not
 	// as one of the game's own effects: those start over when the model changes, such as when a limb comes off, and are
 	// worked out again every frame. This one only changes while it grows.
+	// How dark a layer has to be where its body lies. It follows the light softly, as when you come by with a torch
+	struct Dimmer
+	{
+		float now = -1.0f;
+		float want = 1.0f;
+		float since = 1.0f;
+		float told = -1.0f;
+
+		// True = it has changed enough to be seen
+		bool Follow(RE::FormID a_body, RE::TESObjectREFR* a_ref, float a_delta)
+		{
+			since += a_delta;
+			if (since > 0.2f || now < 0.0f) {
+				since = 0.0f;
+				const auto model = a_ref ? a_ref->Get3D() : nullptr;
+				if (const auto seen = model ? Light::At(model->worldBound.center) : std::nullopt) {
+					want = Light::ShadeOf(*seen, settings.dimInDark);
+					if (std::abs(want - told) > 0.08f) {
+						told = want;
+						SKSE::log::info("[{:08X}] light: ambient {:.2f}, sun {:.2f}, {} lamps {:.2f}, shade {:.2f}", a_body, seen->ambient, seen->sun, seen->count, seen->lamps, want);
+					}
+				}
+			}
+			const float before = now;
+			now = now < 0.0f ? want : now + std::clamp(want - now, -a_delta * 1.5f, a_delta * 1.5f);
+			return before < 0.0f || std::abs(now - set) > 0.01f || (now == want && set != now);
+		}
+
+		float set = -1.0f;  // what the layer has
+	};
+
 	class Frost
 	{
 	public:
@@ -640,6 +674,10 @@ namespace
 			}
 			for (auto& [id, coat] : coats) {
 				Grow(coat, a_delta);
+				if (const auto body = coat.refs.empty() ? nullptr : coat.refs.front().get(); coat.dimmer.Follow(id, body.get(), a_delta)) {
+					coat.paint->baseFillScale = coat.dimmer.set = coat.dimmer.now;
+					coat.changed = true;
+				}
 				int painted = 0;
 				int  taken = 0;
 				bool limb = false;
@@ -685,6 +723,7 @@ namespace
 		{
 			RE::BSTSmartPointer<RE::BSEffectShaderData> paint;
 			std::vector<RE::ObjectRefHandle>            refs;  // the body and its severed limbs
+			Dimmer                                      dimmer;
 			float                                       amount = 0.0f;
 			float                                       rim = 1.0f;
 			float                                       full = 1.0f;  // of the stage it is in
@@ -2102,6 +2141,8 @@ namespace
 			float                           leaving = 0.0f;  // seconds until they are gone
 			RE::BSSoundHandle               sound;
 			bool                            buzzes = false;
+			RE::NiPoint3                    source;          // where the buzz comes from
+			float                           placed = 0.0f;  // seconds since it was put there
 			float                           heard = -1.0f;  // seconds it has been buzzing, until that went to the log
 		};
 
@@ -2114,6 +2155,14 @@ namespace
 			}
 		}
 
+		// The library's own SetPosition hands the place over as one thing, but the game takes three numbers: the sound would play anywhere
+		static void PutAt(RE::BSSoundHandle& a_sound, const RE::NiPoint3& a_place)
+		{
+			using func_t = bool (*)(RE::BSSoundHandle*, float, float, float);
+			static REL::Relocation<func_t> func{ RELOCATION_ID(66370, 67631) };
+			func(&a_sound, a_place.x, a_place.y, a_place.z);
+		}
+
 		// Only near you, and only a few bodies at once
 		void Buzz(Swarm& a_swarm, const RE::NiPoint3& a_center, float a_delta)
 		{
@@ -2122,7 +2171,13 @@ namespace
 				if (away > kHeard * 1.2f) {
 					Hush(a_swarm, 500);
 				} else {
-					a_swarm.sound.SetPosition(a_center);
+					const auto source = a_center + RE::NiPoint3{ 0.0f, 0.0f, 20.0f };
+					a_swarm.placed += a_delta;
+					if (a_swarm.placed > 0.25f && source.GetDistance(a_swarm.source) > 15.0f) {
+						a_swarm.placed = 0.0f;
+						a_swarm.source = source;
+						PutAt(a_swarm.sound, source);
+					}
 					if (a_swarm.heard >= 0.0f && (a_swarm.heard += a_delta) > 2.0f) {
 						a_swarm.heard = -1.0f;
 						SKSE::log::info("Buzz: after 2 seconds playing {}, {} ms long, {:.0f} units away", a_swarm.sound.IsPlaying(), a_swarm.sound.GetDuration(), away);
@@ -2143,8 +2198,10 @@ namespace
 			const auto form = data ? data->LookupForm<RE::BGSSoundDescriptorForm>(0x817, "Rigor Mortis.esp") : nullptr;
 			const bool good = form && audio && audio->BuildSoundDataFromDescriptor(a_swarm.sound, form) && a_swarm.sound.IsValid();
 			if (good) {
-				a_swarm.sound.SetPosition(a_center);
-				a_swarm.sound.SetVolume(std::clamp(settings.flyVolume * (a_swarm.count < 10 ? 0.6f : 1.0f), 0.0f, 1.0f));
+				a_swarm.source = a_center + RE::NiPoint3{ 0.0f, 0.0f, 20.0f };
+				a_swarm.placed = 0.0f;
+				PutAt(a_swarm.sound, a_swarm.source);
+				a_swarm.sound.SetVolume(std::clamp(settings.flyVolume * (a_swarm.count < 10 ? 0.4f : 0.7f), 0.0f, 1.0f));
 				a_swarm.buzzes = a_swarm.sound.Play();
 				a_swarm.heard = 0.0f;
 			}
@@ -2975,6 +3032,13 @@ namespace
 						part.changed = true;
 					}
 				}
+				if (skin.dimmer.Follow(skin.body, ref.get(), a_delta)) {
+					skin.paint->baseFillScale = skin.dimmer.set = skin.dimmer.now;
+					for (auto& part : skin.parts) {
+						part.paint->baseFillScale = skin.dimmer.now;
+						part.changed = true;
+					}
+				}
 				for (auto& part : skin.parts) {
 					part.seen = false;
 				}
@@ -3292,6 +3356,7 @@ namespace
 		{
 			RE::BSTSmartPointer<RE::BSEffectShaderData> paint;
 			std::vector<Part>                           parts;
+			Dimmer                                      dimmer;
 			Paint::Kind                                 kind = Paint::kPale;
 			RE::ObjectRefHandle                         ref;
 			RE::FormID                                  body = 0;  // whose frost it shares
@@ -3326,6 +3391,7 @@ namespace
 				to.paletteTexture = from.paletteTexture;
 				to.grayscaleToColor = from.grayscaleToColor;
 				to.fillColor = from.fillColor;
+				to.baseFillScale = from.baseFillScale;
 				to.rimColor = from.rimColor;
 				to.baseRimAlpha = from.baseRimAlpha;
 				to.edgeExponent = from.edgeExponent;
