@@ -1,4 +1,4 @@
-// Rigor Mortis - A Corpse Overhaul (first called Stages of Death). 1.8.1: bodies stiffen with time, freeze on snow and thaw somewhere warm.
+// Rigor Mortis - A Corpse Overhaul (first called Stages of Death). 1.8.2: bodies stiffen with time, freeze on snow and thaw somewhere warm.
 // A ragdoll's joints have a friction limit: the torque below which they do not turn. Raising it makes a body stiff in the
 // pose it lies in, and a hard enough pull still bends it. In rigor mortis, a joint bent far enough gets its own friction
 // back and stays loose. The game makes the joints anew each time a body loads, so only the state of each body is saved.
@@ -37,9 +37,10 @@
 #include "Tone.h"
 #include "Maggots.h"
 #include "Wounds.h"
+#include "Hide.h"
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 1, 8, 1, 0 },
+	.Version = REL::Version{ 1, 8, 2, 0 },
 	.Name = "RigorMortis",
 	.Author = "A.V.G.V.S",
 	.RuntimeCompatibility = SKSE::VersionIndependence::AddressLibrary);
@@ -113,6 +114,7 @@ namespace
 
 		// Bodies the game may not clear away. Experimental
 		bool  keep = false;
+		bool  tuck = true;  // bones that lie under clothes are left out, as they would come through
 		bool  old = true;  // those placed dead by the game's makers begin at a stage that fits their story
 		float keepMost = 300.0f;
 		float keepAround = 100.0f;  // of those, in the loaded area. These cost time, the others don't
@@ -184,6 +186,7 @@ namespace
 		number("People", "fRotTiles", settings.rotTiles);
 		number("People", "fPaleness", settings.pale);
 		flag("People", "bSkeletonHair", settings.skeletonHair);
+		flag("People", "bHideUnderClothes", settings.tuck);
 		flag("People", "bFluids", settings.fluids);
 		flag("People", "bWounds", settings.wounds);
 		number("People", "fWoundDepth", settings.woundDepth);
@@ -1327,10 +1330,279 @@ namespace
 			}
 		}
 
+		enum class Layer
+		{
+			kNone,
+			kCloth,
+			kSkin,
+			kBones
+		};
+
+		// The meshes of our skeleton, but for its skull
+		static bool IsLimbBone(std::string_view a_name)
+		{
+			static constexpr std::array<std::string_view, 10> names{ "rightleg", "leftleg", "rightarm", "leftarm", "torso", "rightclavicle", "leftclavicle", "pelvis", "rightshoulder", "leftshoulder" };
+			return std::ranges::find(names, a_name) != names.end();
+		}
+
+		// Leaves out what clothes cover of a skeleton or a dried body. Worked out once for each outfit, in the background. Returns false until that is done
+		bool Tuck(RE::NiAVObject* a_model, RE::FormID a_id, const std::function<Layer(RE::BSGeometry*)>& a_layer)
+		{
+			struct Found
+			{
+				RE::BSGeometry*                     geometry;
+				RE::NiSkinInstance*                 skin;
+				RE::NiPointer<RE::NiSkinPartition>  whole;
+				Layer                               layer;
+				std::uint64_t                       shown;  // one bit for each part of it
+			};
+			std::vector<Found> found;
+			bool               dressed = false;
+			RE::BSVisit::TraverseScenegraphGeometries(a_model, [&](RE::BSGeometry* a_geometry) {
+				const auto layer = a_layer(a_geometry);
+				// Nobody fills it any more, so one can look into it. Clothes only have an outside, and would be seen through from within
+				if (const auto shader = layer == Layer::kCloth ? netimmerse_cast<RE::BSShaderProperty*>(a_geometry->GetGeometryRuntimeData().properties[RE::BSGeometry::States::kEffect].get()) : nullptr) {
+					shader->flags.set(RE::BSShaderProperty::EShaderPropertyFlag::kTwoSided);
+				}
+				const auto skin = a_geometry->GetGeometryRuntimeData().skinInstance.get();
+				const auto whole = WholeOf(a_geometry);
+				if (layer == Layer::kNone || !whole || !skin->bones || !skin->skinData || !skin->skinData->boneData || a_geometry->AsDynamicTriShape()) {
+					return RE::BSVisit::BSVisitControl::kContinue;
+				}
+				std::uint64_t shown = ~0ull;
+				if (const auto parts = netimmerse_cast<RE::BSDismemberSkinInstance*>(skin); parts && layer != Layer::kBones) {
+					const auto& data = parts->GetRuntimeData();
+					for (int i = 0; data.partitions && i < (std::min)(data.numPartitions, 64); ++i) {
+						if (!data.partitions[i].editorVisible) {
+							shown &= ~(1ull << i);
+						}
+					}
+				}
+				dressed = dressed || layer == Layer::kCloth;
+				found.push_back({ a_geometry, skin, RE::NiPointer<RE::NiSkinPartition>(whole), layer, shown });
+				return RE::BSVisit::BSVisitControl::kContinue;
+			});
+			std::vector<std::uint64_t> key;
+			for (const auto& one : found) {
+				key.push_back(reinterpret_cast<std::uint64_t>(one.whole.get()));
+				key.push_back(static_cast<std::uint64_t>(one.layer));
+				key.push_back(one.shown);
+			}
+			const auto bare = [&] {
+				for (const auto& one : found) {
+					if (one.layer == Layer::kBones && one.skin->skinPartition != one.whole) {
+						one.skin->skinPartition = one.whole;
+					}
+				}
+			};
+			if (!dressed) {
+				bare();
+				return true;
+			}
+			if (std::ranges::none_of(found, [](const Found& a_one) { return a_one.layer == Layer::kBones; })) {
+				if (std::ranges::find(lacking, a_id) == lacking.end()) {
+					lacking.push_back(a_id);
+					SKSE::log::warn("[{:08X}] under clothes: the body isn't found. What there is:", a_id);
+					RE::BSVisit::TraverseScenegraphGeometries(a_model, [&](RE::BSGeometry* a_geometry) {
+						const auto skin = a_geometry->GetGeometryRuntimeData().skinInstance.get();
+						const auto parts = netimmerse_cast<RE::BSDismemberSkinInstance*>(skin);
+						const auto count = parts ? parts->GetRuntimeData().numPartitions : -1;
+						SKSE::log::warn("  {} ({}), layer {}, skin {} {}, parts {}, slot {}, points {}", a_geometry->name.c_str() ? a_geometry->name.c_str() : "", a_geometry->GetRTTI() ? a_geometry->GetRTTI()->name : "", static_cast<int>(a_layer(a_geometry)), skin && skin->GetRTTI() ? skin->GetRTTI()->name : "none",
+							skin && skin->skinPartition, count, count > 0 && parts->GetRuntimeData().partitions ? parts->GetRuntimeData().partitions[0].slot : 0, WholeOf(a_geometry) ? WholeOf(a_geometry)->vertexCount : 0);
+						return RE::BSVisit::BSVisitControl::kContinue;
+					});
+				}
+				return true;
+			}
+			std::erase(lacking, a_id);
+			auto& look = looks[key];
+			look.used = std::chrono::steady_clock::now();
+			if (!look.done && !look.job.valid()) {
+				bare();
+				if (std::ranges::count_if(looks, [](const auto& a_pair) { return a_pair.second.job.valid(); }) >= 2) {
+					return false;  // it gets its turn
+				}
+				Order order;
+				// Where the skeleton has each bone. Everything is put on it as it stands there
+				std::map<RE::NiAVObject*, Place> stand;
+				std::map<const RE::NiTransform*, Place> tiny;  // those the game keeps in its own list
+				// How the knees and elbows bend in each pose, as a dead body does when it is pulled around
+				struct Joint
+				{
+					std::string_view                                                     name;
+					std::array<float, std::tuple_size_v<decltype(Worn::Bone::bent)>> by;
+				};
+				static constexpr Joint joints[]{ { "thigh", { 0.0f, -70.0f, -20.0f } }, { "calf", { 130.0f, 70.0f, 100.0f } }, { "forearm", { 140.0f, 60.0f, 95.0f } } };
+				const auto lower = [](RE::NiAVObject* a_node) {
+					std::string name(a_node->name.c_str() ? a_node->name.c_str() : "");
+					std::ranges::transform(name, name.begin(), [](unsigned char a_char) { return static_cast<char>(std::tolower(a_char)); });
+					return name;
+				};
+				const auto bend = [&](RE::NiAVObject* a_node, std::size_t a_pose) {
+					Place all;
+					int   steps = 0;
+					for (auto node = a_node; node && steps < 32; node = node->parent, ++steps) {
+						const auto it = stand.find(node);
+						if (it == stand.end()) {
+							continue;
+						}
+						const auto name = lower(node);
+						const auto joint = std::ranges::find_if(joints, [&](const Joint& a_joint) { return name.starts_with("npc ") && name.contains(a_joint.name) && !name.contains("twist"); });
+						if (joint == std::end(joints)) {
+							continue;
+						}
+						const float turn = joint->by[a_pose] * 0.01745329f;
+						Place       by;
+						by.m = { 1, 0, 0, 0, std::cos(turn), -std::sin(turn), 0, std::sin(turn), std::cos(turn) };
+						all = it->second * (by * it->second.Back()) * all;
+					}
+					return all;
+				};
+				// The game keeps fingers and the bones that twist in a list of their own, and leaves their places here empty. They go with the
+				// hand, or with the part of the arm they lie along. Returns which bone of the same mesh that is
+				const auto along = [&](RE::NiSkinInstance* a_skin, std::uint32_t a_bone) {
+					const auto data = a_skin->skinData.get();
+					if (a_skin->bones[a_bone]) {
+						return a_bone;
+					}
+					const auto spot = [&](std::uint32_t i) { return Place(data->boneData[i].skinToBone).Back().t; };
+					const auto at = spot(a_bone);
+					auto       best = a_bone;
+					float      least = 26.0f;  // as far as the tip of a finger is from the wrist, and some more
+					for (std::uint32_t i = 0; i < data->bones; ++i) {
+						const auto name = a_skin->bones[i] ? lower(a_skin->bones[i]) : std::string();
+						static constexpr std::array<std::pair<std::string_view, std::string_view>, 6> parts{ { { "upperarm", "forearm" }, { "forearm", "hand" }, { "hand", "" }, { "thigh", "calf" }, { "calf", "foot" }, { "foot", "" } } };
+						const auto part = std::ranges::find_if(parts, [&](const auto& a_part) { return name.starts_with("npc ") && name.contains(a_part.first) && !name.contains("twist"); });
+						if (part == parts.end() || name.size() < 6) {
+							continue;
+						}
+						const auto from = spot(i);
+						auto       off = at - from;
+						for (std::uint32_t k = 0; !part->second.empty() && k < data->bones; ++k) {
+							const auto next = a_skin->bones[k] ? lower(a_skin->bones[k]) : std::string();
+							if (next.size() > 6 && next.substr(0, 6) == name.substr(0, 6) && next.contains(part->second) && !next.contains("twist")) {
+								const auto  way = spot(k) - from;
+								const float all = way.dot(way), t = all > 1e-6f ? (std::clamp)(off.dot(way) / all, 0.0f, 1.0f) : 0.0f;
+								// Past its end the next one has it
+								off = t < 0.97f ? off - way * t : Wounds::Vec{ 1e6f, 0.0f, 0.0f };
+								break;
+							}
+						}
+						if (const float distance = std::sqrt(off.dot(off)); distance < least) {
+							least = distance;
+							best = i;
+						}
+					}
+					return best;
+				};
+				for (const auto& one : found) {
+					for (std::uint32_t i = 0; one.layer == Layer::kBones && i < one.skin->skinData->bones; ++i) {
+						if (one.skin->bones[i] && !stand.contains(one.skin->bones[i])) {
+							stand.emplace(one.skin->bones[i], Place(one.skin->skinData->boneData[i].skinToBone).Back());
+						} else if (const auto at = !one.skin->bones[i] && one.skin->boneWorldTransforms ? one.skin->boneWorldTransforms[i] : nullptr) {
+							tiny.emplace(at, Place(one.skin->skinData->boneData[i].skinToBone).Back());
+						}
+					}
+				}
+				for (const auto& one : found) {
+					look.wholes.push_back(one.whole);
+					auto&       piece = order.emplace_back();
+					const char* why = "";
+					piece.layer = one.layer;
+					if (const auto parts = one.layer == Layer::kCloth ? netimmerse_cast<RE::BSDismemberSkinInstance*>(one.skin) : nullptr) {
+						const auto& data = parts->GetRuntimeData();
+						for (int i = 0; data.partitions && i < data.numPartitions; ++i) {
+							piece.boots = piece.boots || data.partitions[i].slot == 37;
+						}
+					}
+					// A dried body, unlike a skeleton, fills its clothes
+					const bool solid = one.layer == Layer::kBones && !IsLimbBone(lower(one.geometry));
+					if (!Read(*one.whole, piece.shape, piece.layout, why)) {
+						SKSE::log::info("[{:08X}] under clothes: {} isn't looked at, {}", a_id, one.geometry->name.c_str() ? one.geometry->name.c_str() : "", why);
+						piece.shape = {};
+						continue;
+					}
+					for (std::size_t i = 0; one.layer != Layer::kBones && i < piece.shape.parts.size() && i < 64; ++i) {
+						if (!(one.shown >> i & 1)) {
+							piece.shape.parts[i].clear();
+						}
+					}
+					for (std::uint32_t i = 0; i < one.skin->skinData->bones; ++i) {
+						auto&      bone = piece.bones.emplace_back();
+						const auto with = along(one.skin, i);
+						const auto node = one.skin->bones[with];
+						// Skirts and the like hang on bones of their own. They go with the nearest one the skeleton has
+						auto up = node;
+						for (int steps = 0; up && !stand.contains(up) && steps < 32; ++steps) {
+							up = up->parent;
+						}
+						if (!up) {
+							continue;
+						}
+						auto to = Place(one.skin->skinData->boneData[with].skinToBone);
+						if (up != node) {
+							to = Place(up->world).Back() * (Place(node->world) * to);
+						}
+						bone.place = stand.at(up) * to;
+						const auto own = with != i && one.skin->boneWorldTransforms ? tiny.find(one.skin->boneWorldTransforms[i]) : tiny.end();
+						if (own != tiny.end()) {
+							bone.place = own->second * Place(one.skin->skinData->boneData[i].skinToBone);
+						}
+						if (with != i && one.layer == Layer::kCloth) {
+							++(own != tiny.end() ? look.same : look.guessed);
+						}
+						bone.known = true;
+						for (std::size_t n = 0; n < bone.bent.size(); ++n) {
+							bone.bent[n] = bend(up, n);
+						}
+						const auto name = lower(node);
+						bone.keep = name.contains("neck") || name.contains("head");
+						bone.limb = name.contains("finger") || name.contains("hand") || name.contains("foot") || name.contains("toe") ? 2 : name.contains("forearm") || name.contains("calf") ? 1 : name.contains("pelvis") || name.contains("[com") ? 4 : 0;
+						if (with != i && (bone.limb & 3) == 2 || name.contains("finger")) {
+							bone.limb |= 64;
+						}
+						if (solid) {
+							bone.limb |= 8;
+						} else if (name.contains("thigh") || name.contains("calf") || name.contains("upperarm") || name.contains("forearm")) {
+							bone.limb |= 32;
+						}
+						if (bone.limb & 4 || name.contains("thigh") || name.contains("calf") || name.contains("foot") || name.contains("toe")) {
+							bone.limb |= 16;
+						}
+					}
+				}
+				look.body = a_id;
+				// The look keeps all the meshes alive until this is done
+				look.job = std::async(std::launch::async, [order = std::move(order), wholes = look.wholes]() mutable { return Under(order, wholes); });
+				return false;
+			}
+			if (!look.done) {
+				if (look.job.wait_for(0s) != std::future_status::ready) {
+					bare();
+					return false;
+				}
+				FinishLook(look);
+			}
+			for (std::size_t i = 0; i < found.size() && i < look.cuts.size(); ++i) {
+				if (found[i].layer == Layer::kBones) {
+					const auto& wanted = look.cuts[i] ? look.cuts[i] : found[i].whole;
+					if (found[i].skin->skinPartition != wanted) {
+						found[i].skin->skinPartition = wanted;
+					}
+				}
+			}
+			return true;
+		}
+
 		// Frees what is no longer worn
 		void Update()
 		{
 			const auto time = std::chrono::steady_clock::now();
+			for (auto& [key, look] : looks) {
+				if (look.job.valid() && look.job.wait_for(0s) == std::future_status::ready) {
+					FinishLook(look);
+				}
+			}
 			// Also those nobody waits for any more, or they would hold up the rest
 			for (auto& [key, cut] : cuts) {
 				if (cut.job.valid() && cut.job.wait_for(0s) == std::future_status::ready) {
@@ -1341,6 +1613,10 @@ namespace
 				return;
 			}
 			swept = time;
+			std::erase_if(looks, [&](const auto& a_pair) {
+				const auto& look = a_pair.second;
+				return !look.job.valid() && time - look.used > 60s && std::ranges::all_of(look.cuts, [](const auto& a_cut) { return !a_cut || a_cut->GetRefCount() == 1; });
+			});
 			std::erase_if(cuts, [&](auto& a_pair) {
 				auto& cut = a_pair.second;
 				return !cut.job.valid() && time - cut.used > 60s && (!cut.skin || (cut.skin->GetRefCount() == 1 && (!cut.flesh || cut.flesh->GetRefCount() == 1) && (!cut.maggots || cut.maggots->GetRefCount() == 1)));
@@ -1387,6 +1663,228 @@ namespace
 			std::vector<RE::ID3D11Buffer*>          poses;  // of maggots: the same points, a moment later. The first is the one of the shapes
 		};
 		static_assert(offsetof(Ours, partitions) == 0x18 && offsetof(Ours, whole) == 0x28);
+
+		// A place seen from another: turn, size and move in one
+		struct Place
+		{
+			std::array<float, 9> m{ 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+			Wounds::Vec          t;
+
+			Place() = default;
+			explicit Place(const RE::NiTransform& a_from) :
+				t{ a_from.translate.x, a_from.translate.y, a_from.translate.z }
+			{
+				for (int i = 0; i < 9; ++i) {
+					m[i] = a_from.rotate.entry[i / 3][i % 3] * a_from.scale;
+				}
+			}
+			Wounds::Vec operator*(const Wounds::Vec& v) const
+			{
+				return { m[0] * v.x + m[1] * v.y + m[2] * v.z + t.x, m[3] * v.x + m[4] * v.y + m[5] * v.z + t.y, m[6] * v.x + m[7] * v.y + m[8] * v.z + t.z };
+			}
+			Place operator*(const Place& o) const
+			{
+				Place r;
+				for (int i = 0; i < 3; ++i) {
+					for (int k = 0; k < 3; ++k) {
+						r.m[i * 3 + k] = m[i * 3] * o.m[k] + m[i * 3 + 1] * o.m[3 + k] + m[i * 3 + 2] * o.m[6 + k];
+					}
+				}
+				r.t = *this * o.t;
+				return r;
+			}
+			// Also right for the bones FitLimbs has stretched
+			Place Back() const
+			{
+				const auto& [a, b, c, d, e, f, g, h, i] = m;
+				const float all = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+				const float by = std::abs(all) > 1e-12f ? 1.0f / all : 0.0f;
+				Place       r;
+				r.m = { (e * i - f * h) * by, (c * h - b * i) * by, (b * f - c * e) * by, (f * g - d * i) * by, (a * i - c * g) * by, (c * d - a * f) * by, (d * h - e * g) * by, (b * g - a * h) * by, (a * e - b * d) * by };
+				r.t = r * (t * -1.0f);
+				return r;
+			}
+		};
+
+		struct Worn
+		{
+			struct Bone
+			{
+				Place place;
+				std::array<Place, 3> bent;  // what the poses add to it
+				bool  known = false;
+				bool  keep = false;
+				std::uint8_t limb = 0;  // see Hide::Find
+			};
+			Layer             layer = Layer::kNone;
+			Wounds::Shape     shape;
+			Wounds::Layout    layout;
+			std::vector<Bone> bones;
+			bool              boots = false;
+		};
+		using Order = std::vector<Worn>;
+
+		struct Under_
+		{
+			std::vector<RE::NiSkinPartition*> cuts;  // for each mesh of the order. None: it stays whole
+			std::size_t                       was = 0;
+			std::size_t                       left = 0;
+			std::size_t                       cloth = 0;
+			std::size_t                       skin = 0;
+			bool                              moved = false;
+			double                            time = 0.0;
+		};
+
+		struct Look
+		{
+			std::vector<RE::NiPointer<RE::NiSkinPartition>> wholes;
+			std::vector<RE::NiPointer<RE::NiSkinPartition>> cuts;
+			std::future<Under_>                             job;
+			std::chrono::steady_clock::time_point           used;
+			RE::FormID                                      body = 0;
+			bool                                            done = false;
+			int                                             same = 0, guessed = 0;  // bones of the clothes the game keeps in its own list
+		};
+
+		static Under_ Under(Order& a_order, const std::vector<RE::NiPointer<RE::NiSkinPartition>>& a_wholes)
+		{
+			const auto                begin = std::chrono::steady_clock::now();
+			Under_                    result;
+			Hide::Mesh                cloth, skin, bones;
+			std::vector<Hide::Pose>   poses(a_order.empty() ? 0 : std::tuple_size_v<decltype(Worn::Bone::bent)>);
+			std::vector<Place>        stands;  // how each point of the body got there
+			std::vector<std::uint8_t> keep, limb;
+			std::vector<std::size_t>  first(a_order.size(), 0);
+			result.cuts.resize(a_order.size(), nullptr);
+			for (std::size_t n = 0; n < a_order.size(); ++n) {
+				const auto&               worn = a_order[n];
+				const auto                stride = worn.layout.stride;
+				const std::size_t         count = stride ? worn.shape.vertices.size() / stride : 0;
+				Hide::Mesh                mesh;
+				std::vector<std::uint8_t> lost(count, 0);
+				std::vector<Hide::Mesh>   bent(poses.size());
+				first[n] = bones.points.size();
+				for (std::size_t i = 0; i < count; ++i) {
+					const auto  p = worn.shape.vertices.data() + i * stride;
+					Wounds::Vec v, sum;
+					std::memcpy(&v, p, 12);
+					float all = 0.0f, most = 0.0f;
+					bool  stays = false;
+					std::uint8_t part = 0;
+					Place        stand;
+					stand.m = {};
+					std::array<Wounds::Vec, std::tuple_size_v<decltype(Worn::Bone::bent)>> sums;
+					const Worn::Bone* main = nullptr;
+					for (int k = 0; k < 4; ++k) {
+						std::uint16_t half;
+						std::memcpy(&half, p + worn.layout.skin + 2 * k, 2);
+						const float weight = Wounds::FromHalf(half);
+						const auto  number = p[worn.layout.skin + 8 + k];
+						if (!(weight > 0.0f) || number >= worn.bones.size() || !worn.bones[number].known) {
+							continue;
+						}
+						const auto& bone = worn.bones[number];
+						const auto  at = bone.place * v;
+						sum = sum + at * weight;
+						for (std::size_t n = 0; n < sums.size(); ++n) {
+							sums[n] = sums[n] + bone.bent[n] * at * weight;
+						}
+						for (int n = 0; n < 9; ++n) {
+							stand.m[n] += bone.place.m[n] * weight;
+						}
+						all += weight;
+						if (weight > most) {
+							most = weight;
+							main = &bone;
+							stays = bone.keep;
+							part = bone.limb;
+						}
+					}
+					lost[i] = !(all > 0.01f);
+					mesh.points.push_back(lost[i] ? Wounds::Vec{} : sum * (1.0f / all));
+					for (std::size_t n = 0; n < poses.size(); ++n) {
+						bent[n].points.push_back(lost[i] ? Wounds::Vec{} : sums[n] * (1.0f / all));
+						if (worn.layer == Layer::kBones) {
+							poses[n].turns.push_back(main ? main->bent[n].m : Place{}.m);
+						}
+					}
+					if (worn.layer == Layer::kBones) {
+						keep.push_back(stays || lost[i]);
+						limb.push_back(part);
+						for (auto& one : stand.m) {
+							one = lost[i] ? 0.0f : one / all;
+						}
+						stands.push_back(stand);
+					}
+				}
+				for (const auto& part : worn.shape.parts) {
+					for (std::size_t i = 0; i + 2 < part.size(); i += 3) {
+						if (!lost[part[i]] && !lost[part[i + 1]] && !lost[part[i + 2]]) {
+							mesh.triangles.push_back({ part[i], part[i + 1], part[i + 2] });
+						}
+					}
+				}
+				for (std::size_t n = 0; n < poses.size(); ++n) {
+					if (worn.layer == Layer::kBones) {
+						poses[n].points.insert(poses[n].points.end(), bent[n].points.begin(), bent[n].points.end());
+					} else if (worn.layer == Layer::kCloth) {
+						bent[n].triangles = mesh.triangles;
+						Hide::Add(poses[n].cloth, bent[n]);
+					}
+				}
+				Hide::Add(worn.layer == Layer::kBones ? bones : worn.layer == Layer::kSkin ? skin : cloth, mesh);
+			}
+			result.cloth = cloth.triangles.size();
+			result.skin = skin.triangles.size();
+			if (bones.points.empty()) {
+				poses.clear();
+			}
+			std::vector<Wounds::Vec> moves;
+			const auto               states = Hide::Find(bones, keep, limb, cloth, skin, poses, &moves, std::ranges::any_of(a_order, [](const Worn& a_worn) { return a_worn.boots; }));
+			for (std::size_t n = 0; n < a_order.size(); ++n) {
+				auto& worn = a_order[n];
+				if (worn.layer != Layer::kBones || worn.shape.vertices.empty()) {
+					continue;
+				}
+				std::size_t was = 0, left = 0;
+				for (auto& part : worn.shape.parts) {
+					was += part.size() / 3;
+					left += Hide::Cut(part, states, bones.points, first[n]);
+				}
+				result.was += was;
+				result.left += left;
+				bool moved = false;
+				for (std::size_t i = 0; i * worn.layout.stride < worn.shape.vertices.size() && first[n] + i < moves.size(); ++i) {
+					const auto& by = moves[first[n] + i];
+					if (by.dot(by) > 1e-6f) {
+						moved = true;
+						auto back = stands[first[n] + i].Back();
+						back.t = {};
+						const auto  to = back * by;
+						Wounds::Vec v;
+						std::memcpy(&v, worn.shape.vertices.data() + i * worn.layout.stride, 12);
+						v = v + to;
+						std::memcpy(worn.shape.vertices.data() + i * worn.layout.stride, &v, 12);
+					}
+				}
+				result.moved = result.moved || moved;
+				if (left < was || moved) {
+					result.cuts[n] = Make(a_wholes[n].get(), 0, std::move(worn.shape), nullptr);
+				}
+			}
+			result.time = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+			return result;
+		}
+
+		static void FinishLook(Look& a_look)
+		{
+			const auto made = a_look.job.get();
+			for (const auto cut : made.cuts) {
+				a_look.cuts.emplace_back(cut);
+			}
+			a_look.done = true;
+			SKSE::log::info("[{:08X}] under clothes: {} of {} triangles of the body are left{}. {} of cloth, {} of skin, {} small bones matched, {} guessed, {:.0f} ms", a_look.body, made.left, made.was, made.moved ? ", joints pushed in" : "", made.cloth, made.skin, a_look.same, a_look.guessed, made.time);
+		}
 
 		struct Set3
 		{
@@ -1966,6 +2464,8 @@ namespace
 		RE::BSGraphics::VertexDesc                                                             desc{};
 		bool                                                                                   missing = false;
 		std::map<std::pair<RE::NiSkinPartition*, int>, Cut>                                    cuts;
+		std::vector<RE::FormID> lacking;  // whose body wasn't found, to say it once
+		std::map<std::vector<std::uint64_t>, Look>                                             looks;  // by all that is worn
 		std::chrono::steady_clock::time_point                                                  swept;
 		static inline std::mutex                                                               graveLock;
 		static inline auto& made = *new std::set<const Ours*>;  // all of ours that are in use
@@ -4118,6 +4618,65 @@ namespace
 			});
 		}
 
+		// What a mesh is to the bones under it
+		static Flesh::Layer LayerOf(RE::BSGeometry* a_geometry, const std::vector<RE::NiAVObject*>& a_ours)
+		{
+			using Layer = Flesh::Layer;
+			using Feature = RE::BSShaderMaterial::Feature;
+			const auto& data = a_geometry->GetGeometryRuntimeData();
+			const auto  skin = data.skinInstance.get();
+			if (!skin) {
+				return Layer::kNone;
+			}
+			// Ours are in slot 60, those of beasts in 61, which clothes don't use
+			bool ours = false;
+			int  steps = 0;
+			for (RE::NiAVObject* up = a_geometry; up && !ours && steps < 16; up = up->parent, ++steps) {
+				ours = std::ranges::find(a_ours, up) != a_ours.end();
+			}
+			if (const auto parts = netimmerse_cast<RE::BSDismemberSkinInstance*>(skin); ours || parts && parts->GetRuntimeData().partitions && parts->GetRuntimeData().numPartitions > 0 && parts->GetRuntimeData().partitions[0].slot >= 60 && parts->GetRuntimeData().partitions[0].slot <= 61) {
+				std::string name(a_geometry->name.c_str() ? a_geometry->name.c_str() : "");
+				std::ranges::transform(name, name.begin(), [](unsigned char a_char) { return static_cast<char>(std::tolower(a_char)); });
+				// The game or another mod can give the dried body another name, such as " (FE039802)[1]/ (FE039800) [100%]". So all that is no
+				// head, tail or the like counts
+				static constexpr std::array<std::string_view, 9> others{ "skull", "jaw", "head", "teeth", "eye", "tail", "mouth", "wound", "maggots" };
+				return std::ranges::any_of(others, [&](std::string_view a_other) { return name.contains(a_other); }) ? Layer::kNone : Layer::kBones;
+			}
+			const auto shader = netimmerse_cast<RE::BSLightingShaderProperty*>(data.properties[RE::BSGeometry::States::kEffect].get());
+			if (!shader || !shader->material || IsDirt(a_geometry) || IsGore(a_geometry)) {
+				return Layer::kNone;
+			}
+			const auto feature = shader->material->GetFeature();
+			if (feature == Feature::kFaceGen || feature == Feature::kFaceGenRGBTint) {
+				return Layer::kSkin;  // hidden, but it tells where the clothes are open
+			}
+			return feature == Feature::kHairTint || feature == Feature::kEye || a_geometry->GetAppCulled() ? Layer::kNone : Layer::kCloth;
+		}
+
+		// The bones under what it wears are left out, and come back when that is taken off
+		void Tuck(RE::Actor* a_actor)
+		{
+			const auto model = settings.tuck ? a_actor->Get3D(false) : nullptr;
+			if (!model) {
+				return;
+			}
+			auto&      last = tucked[a_actor->GetFormID()];
+			const auto now = ModelOf(*a_actor);
+			// Now and then also without a change, as other mods can change clothes in place
+			if (last.first == now && ++last.second < 20) {
+				return;
+			}
+			std::vector<RE::NiAVObject*> ours;
+			if (const auto& biped = a_actor->GetBiped2()) {
+				for (const auto& object : biped->objects) {
+					if (object.partClone && object.item && std::ranges::any_of(worn, [&](const auto& a_pair) { return std::ranges::any_of(a_pair, [&](const auto a_body) { return a_body && a_body == object.item; }); })) {
+						ours.push_back(object.partClone.get());
+					}
+				}
+			}
+			last = { carver.Tuck(model, a_actor->GetFormID(), [&](RE::BSGeometry* a_geometry) { return LayerOf(a_geometry, ours); }) ? now : 0, 0 };
+		}
+
 		// Clothes bring the skin that shows between them, and the head is the person's own. Both have to be hidden, or shown
 		// again if the body lives. Hair and beard stay, on the skeleton only if the settings say so
 		static void HideFlesh(RE::Actor* a_actor, bool a_hide, bool a_hair)
@@ -4220,6 +4779,7 @@ namespace
 
 		void Forget()
 		{
+			tucked.clear();
 			skins.clear();
 		}
 
@@ -4463,6 +5023,7 @@ namespace
 		RE::TESObjectARMO*                   dried = nullptr;
 		RE::TESObjectARMO*                   bones = nullptr;
 		RE::TESObjectARMO*                   worn[kKinds][2]{};  // by kind: dried, bones
+		std::unordered_map<RE::FormID, std::pair<std::size_t, int>> tucked;  // what each skeleton wore when its bones were last looked at
 		RE::NiPointer<RE::NiTexture>         heads[2];           // kept, or the game would load them anew without our change
 		RE::TESRace*                         khajiit = nullptr;
 		RE::TESRace*                         argonian = nullptr;
@@ -6843,6 +7404,7 @@ namespace
 			if (body.shape == People::kSkeleton) {
 				People::FitLimbs(actor);
 			}
+			people.Tuck(actor);
 		}
 	}
 
@@ -6966,6 +7528,9 @@ namespace
 						if (body.shape == People::kSkeleton) {
 							People::FitLimbs(actor);
 						}
+						if (body.shape > People::kOwn) {
+							people.Tuck(actor);
+						}
 					}
 					continue;  // the next look lets go of it, or sees that it was raised
 				}
@@ -6989,6 +7554,9 @@ namespace
 				}
 				if (body.shape == People::kSkeleton) {
 					People::FitLimbs(actor);
+				}
+				if (body.shape > People::kOwn) {
+					people.Tuck(actor);
 				}
 				if (body.settle > 0.0f) {
 					body.settle -= passed;
