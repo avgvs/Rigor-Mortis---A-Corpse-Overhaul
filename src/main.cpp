@@ -1,4 +1,4 @@
-// Rigor Mortis - A Corpse Overhaul (first called Stages of Death). 1.7.0: bodies stiffen with time, freeze on snow and thaw somewhere warm.
+// Rigor Mortis - A Corpse Overhaul (first called Stages of Death). 1.7.1: bodies stiffen with time, freeze on snow and thaw somewhere warm.
 // A ragdoll's joints have a friction limit: the torque below which they do not turn. Raising it makes a body stiff in the
 // pose it lies in, and a hard enough pull still bends it. In rigor mortis, a joint bent far enough gets its own friction
 // back and stays loose. The game makes the joints anew each time a body loads, so only the state of each body is saved.
@@ -5429,8 +5429,9 @@ namespace
 				}
 			};
 			// Susanna (2), Eltrys, Tova, Vantus Loreius and Curwe, Veezara, Gabriella, Festus Krex, the soldier among them,
-			// and the soldiers and prisoners in Helgen (3)
-			for (const RE::FormID id : { 0x0D2C9D, 0x0D5810, 0x101000, 0x0D2B16, 0x07F429, 0x07F42A, 0x02E447, 0x02FB1A, 0x0E0D6F, 0x0B08A1, 0x0F94B5, 0x0F94B2, 0x0F94B1 }) {
+			// the soldiers and prisoners in Helgen (3), and Gunjar and a Stormcloak soldier in its keep. Not the mage in the cage there:
+			// he was locked in for weeks
+			for (const RE::FormID id : { 0x0D2C9D, 0x0D5810, 0x101000, 0x0D2B16, 0x07F429, 0x07F42A, 0x02E447, 0x02FB1A, 0x0E0D6F, 0x0B08A1, 0x0F94B5, 0x0F94B2, 0x0F94B1, 0x09B0AD, 0x0B79BC }) {
 				add(justKilled, id, "Skyrim.esm");
 			}
 			add(justKilled, 0x00F4B0, "Dawnguard.esm");   // Vigilant Tolan
@@ -5458,7 +5459,7 @@ namespace
 					SKSE::log::warn("sNeverChange: \"{}\" was not found", entry);
 				}
 			}
-			SKSE::log::info("Story: {} bodies never change, {} of 15 count as just killed", spared.size(), justKilled.size());
+			SKSE::log::info("Story: {} bodies never change, {} of 17 count as just killed", spared.size(), justKilled.size());
 		}
 
 		static bool IsSnow(RE::MATERIAL_ID a_material)
