@@ -43,6 +43,17 @@ namespace Story
 
 #include "StoryList.inc"
 
+	// What the list said of these in 1.8.2. Saves since 1.8.3 remember it for each body, so nothing has to be added here. kNone = not on it
+	constexpr Listed kBefore[]{
+		{ 0, 0x0ED576, Stage::kDried }, { 0, 0x0C176C, Stage::kDried }, { 0, 0x10474F, Stage::kDried }, { 2, 0x018D94, Stage::kDried },
+		{ 0, 0x0375AA, Stage::kNone }, { 0, 0x0373A6, Stage::kNone }, { 0, 0x0C0135, Stage::kNone }, { 0, 0x093854, Stage::kNone },
+		{ 0, 0x0C3700, Stage::kNone }, { 0, 0x0C36FF, Stage::kNone }, { 2, 0x029866, Stage::kNone }, { 2, 0x029865, Stage::kNone },
+		{ 2, 0x029864, Stage::kNone }, { 2, 0x019330, Stage::kNone }, { 2, 0x01931B, Stage::kNone }, { 2, 0x019265, Stage::kNone },
+		{ 2, 0x019264, Stage::kNone }, { 2, 0x019263, Stage::kNone }, { 2, 0x019262, Stage::kNone }, { 0, 0x0BFE7F, Stage::kNone },
+		{ 0, 0x0F21FD, Stage::kNone }, { 0, 0x07B7F1, Stage::kNone }, { 0, 0x042B8B, Stage::kNone }, { 0, 0x07B853, Stage::kNone },
+		{ 0, 0x0B6424, Stage::kNone }, { 0, 0x0C49DF, Stage::kNone }, { 0, 0x0B41EA, Stage::kNone }
+	};
+
 	// What kind of place a nameless body lies in
 	enum class Kind : std::uint8_t
 	{

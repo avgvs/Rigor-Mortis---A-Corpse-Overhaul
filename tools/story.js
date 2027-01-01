@@ -29,6 +29,27 @@ for (const line of fs.readFileSync(list, 'latin1').split(/\r?\n/)) {
 	people++;
 	for (const o of refs) { const [f, n] = split(o.id); out.push(`{ ${f}, ${hex(n)}, Stage::${stage} },  // ${id[1]}`); }
 }
+// Nameless ones whose place tells more than its kind does, by the ID of the body. Notes count first, what lies around them only without any
+const nameless = [
+	['0:375aa 0:373a6', 'kStiff', 'Bleak Falls Barrow, their friends still camp there'],
+	['0:c0135', 'kStiff', 'Mistwatch, a note: the boss has yet to hear of it'],
+	['0:93854', 'kSwollen', 'Nchuand-Zel, the one guard who stayed with Stromm'],
+	['0:c3700 0:c36ff', 'kRotting', 'Nchuand-Zel, the guards killed at the camp, in Staubin\'s diary'],
+	['2:29866 2:29865 2:29864 2:19330 2:1931b 2:19265 2:19264 2:19263 2:19262', 'kSwollen', 'White Ridge Barrow, where the two with the spiders are still at it'],
+	['0:bfe7f', 'kRotting', 'Mzinchaleft, in a Falmer tent'],
+	['0:f21fd', 'kRotting', 'Raldbthar, among the Falmer'],
+	['0:7b7f1 0:42b8b 0:7b853', 'kRotting', 'Volskygge'],
+	['0:b6424', 'kRotting', 'Yngol Barrow, came to study it'],
+	['0:c49df', 'kRotting', 'Pinepeak Cavern, as the other hunter'],
+	['0:b41ea', 'kRotting', 'near Fort Amol, as the five others'],
+];
+for (const [ids, to, why] of nameless) {
+	for (const id of ids.split(' ')) {
+		if (!B.some(o => o.id === id)) throw Error('no body ' + id);
+		const [f, n] = split(id);
+		out.push(`{ ${f}, ${hex(n)}, Stage::${to} },  // ${why}`);
+	}
+}
 // Nameless ones that a quest turns on by itself: they have only just died when they appear
 const own = new Set(S.tab.map(a => a[0]));
 for (const o of B) {

@@ -1,4 +1,4 @@
-// Rigor Mortis - A Corpse Overhaul (first called Stages of Death). 1.8.2: bodies stiffen with time, freeze on snow and thaw somewhere warm.
+// Rigor Mortis - A Corpse Overhaul (first called Stages of Death). 1.8.3: bodies stiffen with time, freeze on snow and thaw somewhere warm.
 // A ragdoll's joints have a friction limit: the torque below which they do not turn. Raising it makes a body stiff in the
 // pose it lies in, and a hard enough pull still bends it. In rigor mortis, a joint bent far enough gets its own friction
 // back and stays loose. The game makes the joints anew each time a body loads, so only the state of each body is saved.
@@ -282,6 +282,8 @@ namespace
 		float                                  leaked = 0.0f;  // the stain it left on the ground, 0 to 1
 		RE::NiPoint3                           spot;           // where that is
 		RE::FormID                             space = 0;      // and in which interior or world
+		std::optional<Story::Stage>            given;          // what the list said when it began, if it was placed dead. Empty = not known
+		float                                  givenAt = 0.0f; // the hour it began at
 
 		// Worked out again after loading
 		Stage stage = Stage::kLimp;
@@ -6300,6 +6302,11 @@ namespace
 					listed[id] = entry.stage;
 				}
 			}
+			for (const auto& entry : Story::kBefore) {
+				if (const auto id = find(entry.file, entry.id)) {
+					before[id] = entry.stage;
+				}
+			}
 			for (const auto& entry : Story::kTied) {
 				if (const auto id = find(entry.file, entry.id)) {
 					tied[id] = { entry.which, entry.whenOff };
@@ -6344,6 +6351,13 @@ namespace
 		bool IsTied(RE::FormID a_body) const
 		{
 			return tied.contains(a_body);
+		}
+
+		// The same in 1.8.2
+		Story::Stage Before(RE::FormID a_body) const
+		{
+			const auto it = before.find(a_body);
+			return it == before.end() ? Listed(a_body) : it->second;
 		}
 
 		Story::Stage Listed(RE::FormID a_body) const
@@ -6403,6 +6417,7 @@ namespace
 			std::uint8_t which = 0;
 			bool         whenOff = false;
 		};
+		std::unordered_map<RE::FormID, Story::Stage>        before;
 		std::unordered_map<RE::FormID, Story::Stage>        listed;
 		std::unordered_map<RE::FormID, Tie>                 tied;
 		std::array<State, std::size(Story::kSwitches)>      switches;
@@ -6913,15 +6928,16 @@ namespace
 	}
 
 	// Someone placed dead by the game's makers begins at the stage that fits their story, or the place they lie in
-	void Begin(RE::Actor* a_actor, Body& a_body)
+	void Begin(RE::Actor* a_actor, Body& a_body, bool a_before = false)
 	{
 		const auto id = a_actor->GetFormID();
+		a_body.given = a_before ? oldBodies.Before(id) : oldBodies.Listed(id);
 		if (const float day = oldBodies.DayOf(id); day >= 0.0f) {
 			a_body.updated = (std::min)(day, Now());
 			SKSE::log::info("[{:08X}] old body: came with an event, {:.1f} hours ago", id, (Now() - a_body.updated) * 24.0f);
 			return;
 		}
-		auto        stage = oldBodies.Listed(id);
+		auto        stage = *a_body.given;
 		const char* why = "on the list";
 		const auto  cell = a_actor->GetParentCell();
 		const auto  seed = id & 0xFFFFFF;
@@ -6961,7 +6977,8 @@ namespace
 			const Story::Times times{ settings.rigorFull, settings.rigorEnd, settings.bloatStart, settings.bloatFull, settings.rotStart, settings.rotFull, settings.draugr, settings.skeleton };
 			a_body.clock = (std::min)(Story::HourOf(stage, times, hour), LastHour(true));
 		}
-		SKSE::log::info("[{:08X}] old body: {}{}, {}, clock {:.1f}", id, Story::kNames[static_cast<int>(stage)], cold ? ", but frozen by the cold" : "", why, a_body.clock);
+		a_body.givenAt = a_body.clock;
+		SKSE::log::info("[{:08X}] old body{}: {}{}, {}, clock {:.1f}", id, a_before ? " in 1.8.2" : "", Story::kNames[static_cast<int>(stage)], cold ? ", but frozen by the cold" : "", why, a_body.clock);
 	}
 
 	// Known from a version before 1.8.1, which may not have given them their stage. Each is looked at once more, when it is next seen
@@ -6979,6 +6996,8 @@ namespace
 		}
 		Body start;
 		Begin(a_actor, start);
+		a_body.given = start.given;
+		a_body.givenAt = start.givenAt;
 		const float now = Now();
 		const float reached = a_body.clock + (std::max)(0.0f, now - a_body.updated) * 24.0f;  // what it would be at in a moment
 		if (start.frost > 0.0f || start.clock <= reached) {
@@ -6989,6 +7008,44 @@ namespace
 		a_body.clock = start.clock;
 		a_body.frost = 0.0f;
 		a_body.updated = now;
+		a_body.loaded = false;  // everything at once
+	}
+
+	// The list says something else of these now than when they began. Found out after loading a save, and done when they are next seen
+	std::unordered_set<RE::FormID> changed;
+
+	void FindChanged()
+	{
+		for (const auto& [id, body] : bodies) {
+			if (id >> 24 != 0xFF && !pending.contains(id) && body.given.value_or(oldBodies.Before(id)) != oldBodies.Listed(id)) {
+				changed.insert(id);
+			}
+		}
+	}
+
+	// It gets its new start, and the time it has changed for since you first saw it counts on from there. This can also make it fresher
+	void Change(RE::Actor* a_actor, Body& a_body)
+	{
+		const auto id = a_actor->GetFormID();
+		changed.erase(id);
+		if (!(a_actor->formFlags & RE::Actor::RecordFlags::kStartsDead) || !people.Is(a_actor) || surroundings.JustKilled(a_actor)) {
+			return;
+		}
+		Body start;
+		Begin(a_actor, start);
+		if (!a_body.given) {
+			Body old;
+			Begin(a_actor, old, true);
+			a_body.givenAt = old.givenAt;
+		}
+		const float since = start.frost > 0.0f ? 0.0f : (std::max)(0.0f, a_body.clock - a_body.givenAt);
+		const float clock = (std::min)(start.clock + since, (std::max)(start.clock, LastHour(true)));
+		SKSE::log::info("[{:08X}] the list has changed: goes from {:.1f} to {:.1f} hours, {:.1f} of them since it began", id, a_body.clock, clock, since);
+		a_body.clock = clock;
+		a_body.frost = start.frost;
+		a_body.given = start.given;
+		a_body.givenAt = start.givenAt;
+		a_body.leaked = (std::min)(a_body.leaked, People::StainAt(clock));
 		a_body.loaded = false;  // everything at once
 	}
 
@@ -7046,6 +7103,8 @@ namespace
 			if (known != bodies.end() && known->second.race == race) {
 				if (settings.old && !known->second.walks && pending.contains(id)) {
 					Catch(actor.get(), known->second);
+				} else if (settings.old && !known->second.walks && changed.contains(id)) {
+					Change(actor.get(), known->second);
 				}
 				// The same one may have come back to life while you were away, and died again before we saw it alive
 				const auto  high = actor->GetActorRuntimeData().currentProcess;
@@ -7089,6 +7148,7 @@ namespace
 		const std::scoped_lock guard{ lock, deathLock };
 		bodies.clear();
 		pending.clear();
+		changed.clear();
 		deaths.clear();
 		deathCycle.Forget();
 		oldBodies.Forget();
@@ -7490,11 +7550,12 @@ namespace
 				looks = looks || !deaths.empty();  // at once, before time can be skipped
 			}
 			// Before they are shown at their old stage
-			looks = looks || (settings.old && std::ranges::any_of(pending, [](RE::FormID a_id) {
+			const auto waits = [](RE::FormID a_id) {
 				const auto it = bodies.find(a_id);
 				const auto actor = it != bodies.end() && !it->second.loaded && !it->second.walks ? RE::TESForm::LookupByID<RE::Actor>(a_id) : nullptr;
 				return actor && actor->Is3DLoaded();
-			}));
+			};
+			looks = looks || (settings.old && (std::ranges::any_of(pending, waits) || std::ranges::any_of(changed, waits)));
 			if (looks) {
 				look = 0.0f;
 				Look();
@@ -7636,6 +7697,8 @@ namespace
 	constexpr std::uint32_t kEventsVersion = 1;
 	constexpr std::uint32_t kPending = 'PEND';
 	constexpr std::uint32_t kPendingVersion = 1;
+	constexpr std::uint32_t kGiven = 'GIVN';
+	constexpr std::uint32_t kGivenVersion = 1;
 	constexpr std::uint32_t kVersion = 2;  // 2: the stain
 	// Days. The game has long cleared away a body it made up itself by then. Others can lie there for good, and would start over
 	constexpr float kForget = 30.0f;
@@ -7685,6 +7748,16 @@ namespace
 			a_save->WriteRecordData(static_cast<std::uint32_t>(pending.size()));
 			for (const auto id : pending) {
 				a_save->WriteRecordData(id);
+			}
+		}
+		if (a_save->OpenRecord(kGiven, kGivenVersion)) {
+			a_save->WriteRecordData(static_cast<std::uint32_t>(std::ranges::count_if(bodies, [](const auto& a_entry) { return a_entry.second.given.has_value(); })));
+			for (const auto& [id, body] : bodies) {
+				if (body.given) {
+					a_save->WriteRecordData(id);
+					a_save->WriteRecordData(static_cast<std::uint8_t>(*body.given));
+					a_save->WriteRecordData(body.givenAt);
+				}
 			}
 		}
 		SKSE::log::info("Game saved: {} bodies", bodies.size());
@@ -7772,6 +7845,24 @@ namespace
 				}
 				continue;
 			}
+			if (type == kGiven && version == kGivenVersion) {  // after the bodies themselves
+				std::uint32_t count = 0;
+				a_save->ReadRecordData(count);
+				for (std::uint32_t i = 0; i < count; ++i) {
+					RE::FormID   id = 0;
+					std::uint8_t stage = 0;
+					float        hour = 0.0f;
+					if (!a_save->ReadRecordData(id) || !a_save->ReadRecordData(stage) || !a_save->ReadRecordData(hour)) {
+						break;
+					}
+					const auto it = a_save->ResolveFormID(id, id) ? bodies.find(id) : bodies.end();
+					if (it != bodies.end() && stage <= static_cast<std::uint8_t>(Story::Stage::kNone)) {
+						it->second.given = static_cast<Story::Stage>(stage);
+						it->second.givenAt = hour;
+					}
+				}
+				continue;
+			}
 			if (type != kRecord || version > kVersion) {
 				continue;
 			}
@@ -7786,7 +7877,8 @@ namespace
 				}
 			}
 		}
-		SKSE::log::info("Save loaded: {} bodies known, {} of them to look at again", bodies.size(), pending.size());
+		FindChanged();
+		SKSE::log::info("Save loaded: {} bodies known, {} of them to look at again, {} with a new start", bodies.size(), pending.size(), changed.size());
 	}
 
 	void OnRevert(SKSE::SerializationInterface*)

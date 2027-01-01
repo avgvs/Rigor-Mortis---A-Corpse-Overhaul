@@ -152,6 +152,8 @@ inline constexpr Listed kListed[]{
 	{ 2, 0x036627, Stage::kSwollen },  // Treasure Hunter
 	{ 2, 0x03662C, Stage::kSwollen },  // Treasure Hunter
 	{ 2, 0x03A1EE, Stage::kSwollen },  // Reaver
+	{ 0, 0x0ED576, Stage::kSwollen },  // Adventurer
+	{ 0, 0x0C176C, Stage::kSwollen },  // Adventurer
 	{ 0, 0x0A9F98, Stage::kRotting },  // Valie
 	{ 0, 0x04811C, Stage::kRotting },  // Ramati
 	{ 0, 0x048119, Stage::kRotting },  // Mani
@@ -179,19 +181,40 @@ inline constexpr Listed kListed[]{
 	{ 2, 0x03B53F, Stage::kRotting },  // Eydis
 	{ 2, 0x02B237, Stage::kRotting },  // Bjornolfr
 	{ 2, 0x03571E, Stage::kRotting },  // Raleth Eldri
-	{ 0, 0x0ED576, Stage::kDried },  // Adventurer
-	{ 0, 0x0C176C, Stage::kDried },  // Adventurer
-	{ 0, 0x10474F, Stage::kDried },  // Adventurer
+	{ 2, 0x018D94, Stage::kRotting },  // Adventurer
 	{ 1, 0x001BB6, Stage::kDried },  // Katria
 	{ 1, 0x0146DD, Stage::kDried },  // Adventurer
-	{ 2, 0x018D94, Stage::kDried },  // Adventurer
 	{ 2, 0x03888C, Stage::kDried },  // Hrodulf
 	{ 0, 0x09D760, Stage::kSkeleton },  // Dark Brotherhood Assassin
+	{ 0, 0x10474F, Stage::kSkeleton },  // Adventurer
 	{ 0, 0x0D5048, Stage::kFrozen },  // Borvir
 	{ 0, 0x0EF617, Stage::kFrozen },  // Ilas-Tei
 	{ 0, 0x064EAF, Stage::kFrozen },  // Isabelle Rolaine
 	{ 0, 0x0E4A1C, Stage::kFrozen },  // Adventurer
 	{ 2, 0x02AD3A, Stage::kFrozen },  // Esmond Tyne
+	{ 0, 0x0375AA, Stage::kStiff },  // Bleak Falls Barrow, their friends still camp there
+	{ 0, 0x0373A6, Stage::kStiff },  // Bleak Falls Barrow, their friends still camp there
+	{ 0, 0x0C0135, Stage::kStiff },  // Mistwatch, a note: the boss has yet to hear of it
+	{ 0, 0x093854, Stage::kSwollen },  // Nchuand-Zel, the one guard who stayed with Stromm
+	{ 0, 0x0C3700, Stage::kRotting },  // Nchuand-Zel, the guards killed at the camp, in Staubin's diary
+	{ 0, 0x0C36FF, Stage::kRotting },  // Nchuand-Zel, the guards killed at the camp, in Staubin's diary
+	{ 2, 0x029866, Stage::kSwollen },  // White Ridge Barrow, where the two with the spiders are still at it
+	{ 2, 0x029865, Stage::kSwollen },  // White Ridge Barrow, where the two with the spiders are still at it
+	{ 2, 0x029864, Stage::kSwollen },  // White Ridge Barrow, where the two with the spiders are still at it
+	{ 2, 0x019330, Stage::kSwollen },  // White Ridge Barrow, where the two with the spiders are still at it
+	{ 2, 0x01931B, Stage::kSwollen },  // White Ridge Barrow, where the two with the spiders are still at it
+	{ 2, 0x019265, Stage::kSwollen },  // White Ridge Barrow, where the two with the spiders are still at it
+	{ 2, 0x019264, Stage::kSwollen },  // White Ridge Barrow, where the two with the spiders are still at it
+	{ 2, 0x019263, Stage::kSwollen },  // White Ridge Barrow, where the two with the spiders are still at it
+	{ 2, 0x019262, Stage::kSwollen },  // White Ridge Barrow, where the two with the spiders are still at it
+	{ 0, 0x0BFE7F, Stage::kRotting },  // Mzinchaleft, in a Falmer tent
+	{ 0, 0x0F21FD, Stage::kRotting },  // Raldbthar, among the Falmer
+	{ 0, 0x07B7F1, Stage::kRotting },  // Volskygge
+	{ 0, 0x042B8B, Stage::kRotting },  // Volskygge
+	{ 0, 0x07B853, Stage::kRotting },  // Volskygge
+	{ 0, 0x0B6424, Stage::kRotting },  // Yngol Barrow, came to study it
+	{ 0, 0x0C49DF, Stage::kRotting },  // Pinepeak Cavern, as the other hunter
+	{ 0, 0x0B41EA, Stage::kRotting },  // near Fort Amol, as the five others
 	{ 0, 0x08019C, Stage::kFresh },  // turned on by a quest, Hob's Fall Cave
 	{ 0, 0x0A88C3, Stage::kFresh },  // turned on by a quest, Rannveig's Fast
 	{ 2, 0x0395C8, Stage::kFresh },  // turned on by a quest, Damphall Mine
