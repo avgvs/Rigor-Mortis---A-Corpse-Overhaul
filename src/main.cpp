@@ -1,4 +1,4 @@
-// Rigor Mortis - A Corpse Overhaul (first called Stages of Death). 1.7.1: bodies stiffen with time, freeze on snow and thaw somewhere warm.
+// Rigor Mortis - A Corpse Overhaul (first called Stages of Death). 1.8.0: bodies stiffen with time, freeze on snow and thaw somewhere warm.
 // A ragdoll's joints have a friction limit: the torque below which they do not turn. Raising it makes a body stiff in the
 // pose it lies in, and a hard enough pull still bends it. In rigor mortis, a joint bent far enough gets its own friction
 // back and stays loose. The game makes the joints anew each time a body loads, so only the state of each body is saved.
@@ -33,12 +33,13 @@
 #include "Crows.h"
 #include "Light.h"
 #include "Paint.h"
+#include "Story.h"
 #include "Tone.h"
 #include "Maggots.h"
 #include "Wounds.h"
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 1, 7, 1, 0 },
+	.Version = REL::Version{ 1, 8, 0, 0 },
 	.Name = "RigorMortis",
 	.Author = "A.V.G.V.S",
 	.RuntimeCompatibility = SKSE::VersionIndependence::AddressLibrary);
@@ -112,12 +113,15 @@ namespace
 
 		// Bodies the game may not clear away. Experimental
 		bool  keep = false;
-		float keepMost = 20.0f;
+		bool  old = true;  // those placed dead by the game's makers begin at a stage that fits their story
+		float keepMost = 300.0f;
+		float keepAround = 100.0f;  // of those, in the loaded area. These cost time, the others don't
 
 		// Keys for testing, off unless they are in the settings file
 		std::uint32_t key = 0;
 		std::uint32_t nextKey = 0;
 		std::uint32_t patternKey = 0;
+		std::uint32_t allKey = 0;
 		bool          details = false;  // write everything to the log
 	} settings;
 
@@ -170,8 +174,11 @@ namespace
 		}
 		flag("Support", "bFullLog", settings.details);
 		flag("Bodies", "iKeepBodies", settings.keep);
+		flag("Bodies", "bOldBodies", settings.old);
 		number("Bodies", "iMostKept", settings.keepMost);
-		settings.keepMost = std::clamp(settings.keepMost, 1.0f, 100.0f);
+		settings.keepMost = std::clamp(settings.keepMost, 1.0f, 1000.0f);
+		number("Bodies", "iMostAround", settings.keepAround);
+		settings.keepAround = std::clamp(settings.keepAround, 1.0f, 200.0f);
 		flag("People", "bPeopleRot", settings.people);
 		flag("People", "bRaisedStayRotten", settings.raisedRot);
 		number("People", "fRotTiles", settings.rotTiles);
@@ -5353,6 +5360,19 @@ namespace
 				}
 			}
 			dungeon = RE::TESForm::LookupByID<RE::BGSKeyword>(0x130DB);
+			const auto fill = [](std::vector<RE::BGSKeyword*>& a_list, std::initializer_list<RE::FormID> a_ids) {
+				for (const auto id : a_ids) {
+					if (const auto keyword = RE::TESForm::LookupByID<RE::BGSKeyword>(id)) {
+						a_list.push_back(keyword);
+					}
+				}
+			};
+			// Dwelling, habitation, town, settlement, city, farm, mill, house, store, inn, barracks, temple, castle, cemetery, jail, guild,
+			// Orc stronghold, steward's and player's house
+			fill(lived, { 0x130DC, 0x39793, 0x13166, 0x13167, 0x13168, 0x18EF0, 0x18EF2, 0x1CB85, 0x1CB86, 0x1CB87, 0x1CD55, 0x1CD56, 0x1CD57, 0x1CD58, 0x1CD59, 0x1CD5A, 0x130E9, 0x504F9, 0xFC1A3 });
+			fill(camps, { 0x130DF, 0x130EC, 0x130EB, 0x130EE, 0x130E7, 0x130E8 });                                       // bandits, warlocks, vampires, Forsworn, fort, soldiers
+			fill(lairs, { 0x130DE, 0x130E4, 0x130E5, 0x130E6, 0x130EA, 0x130ED, 0x130E0, 0x18EF1 });                     // animals, Falmer, giants, hagravens, spriggans, werewolves, dragon, mine
+			fill(tombs, { 0x130E2, 0x130E1, 0x130E3 });                                                                  // draugr, dragon priest, Dwemer
 			for (const RE::FormID id : { 0x13796, 0xD205E, 0x13797, 0x1397A, 0x10EAD7, 0x35D59 }) {  // undead, ghosts, daedra, Dwemer machines, familiars, dragons
 				if (const auto keyword = RE::TESForm::LookupByID<RE::BGSKeyword>(id)) {
 					skipped.push_back(keyword);
@@ -5363,6 +5383,9 @@ namespace
 				for (const auto form : data->GetFormArray(type)) {
 					if (form && form->GetFormType() == type && Burns(Model(form))) {
 						burning.insert(form->GetFormID());
+						if (Model(form).contains("campfire")) {
+							camping.insert(form->GetFormID());
+						}
 					}
 				}
 			}
@@ -5385,6 +5408,36 @@ namespace
 			return base && justKilled.contains(base->GetFormID());
 		}
 
+		// What a nameless body placed dead lies in. It tells the same for the same body every time
+		Story::Kind KindOf(const RE::TESObjectCELL* a_cell) const
+		{
+			const auto location = a_cell->GetLocation();
+			const auto has = [&](const auto& a_list) {
+				return location && std::ranges::any_of(a_list, [&](const auto a_keyword) { return location->HasKeyword(a_keyword); });
+			};
+			const bool wild = location && dungeon && location->HasKeyword(dungeon);
+			if (!wild && has(lived)) {
+				return Story::Kind::kLived;
+			}
+			if (!a_cell->IsInteriorCell() || has(camps)) {
+				return Story::Kind::kCamp;
+			}
+			return has(lairs) ? Story::Kind::kLair : has(tombs) ? Story::Kind::kOld : Story::Kind::kCamp;
+		}
+
+		bool ByCampfire(const RE::NiPoint3& a_spot) const
+		{
+			return std::ranges::any_of(campfires, [&](const auto& a_fire) { return a_fire.GetDistance(a_spot) < 600.0f; });
+		}
+
+		// Is it one the game's makers placed, and not another mod? Those may need their people to be recognised
+		static bool OfTheGame(RE::Actor* a_actor)
+		{
+			const auto base = a_actor->GetActorBase();
+			const auto file = base ? base->GetFile(0) : nullptr;
+			return file && std::ranges::any_of(std::array{ "Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm" }, [&](const char* a_name) { return _stricmp(file->fileName, a_name) == 0; });
+		}
+
 		bool Skips(RE::Actor* a_actor) const
 		{
 			return Spared(a_actor) || a_actor->IsPlayerRef() || a_actor->IsSummoned() || a_actor->IsChild() ||  // children are left alone altogether
@@ -5397,6 +5450,7 @@ namespace
 		void Look(std::vector<RE::NiPointer<RE::Actor>>& a_actors, std::vector<RE::NiPointer<RE::TESObjectREFR>>& a_limbs)
 		{
 			fires.clear();
+			campfires.clear();
 			const auto tes = RE::TES::GetSingleton();
 			if (!tes) {
 				return;
@@ -5409,6 +5463,9 @@ namespace
 						a_limbs.emplace_back(a_ref);
 					} else if (IsFire(a_ref)) {
 						fires.push_back(a_ref->GetPosition());
+						if (camping.contains(a_ref->GetBaseObject()->GetFormID())) {
+							campfires.push_back(a_ref->GetPosition());
+						}
 					}
 					return RE::BSContainer::ForEachResult::kContinue;
 				});
@@ -5605,9 +5662,12 @@ namespace
 		std::vector<RE::BGSKeyword*>         skipped;
 		RE::BGSKeyword*                      dungeon = nullptr;
 		std::vector<RE::NiPoint3>            fires;
+		std::vector<RE::NiPoint3>            campfires;  // the ones of those that someone has to keep going, unlike the braziers in a tomb
+		std::unordered_set<RE::FormID>       camping;
 		std::unordered_set<RE::FormID>       burning;  // things that are a lit fire
 		std::unordered_set<RE::FormID>       spared;
 		std::unordered_set<RE::FormID>       justKilled;
+		std::vector<RE::BGSKeyword*>         lived, camps, lairs, tombs;
 	} surroundings;
 
 	// ---------- The clock ----------
@@ -5662,6 +5722,130 @@ namespace
 		       a_body.clock >= settings.rigorEnd    ? "loose again" :
 		                                              "fresh";
 	}
+
+	// Bodies the game's makers placed dead. Some only appear with an event, and for those the day it happened is noted
+	class OldBodies
+	{
+	public:
+		void Load()
+		{
+			const auto data = RE::TESDataHandler::GetSingleton();
+			const auto find = [&](std::uint8_t a_file, RE::FormID a_id) {
+				const auto form = data->LookupForm(a_id, Story::kFiles[a_file]);
+				return form ? form->GetFormID() : data->LookupFormID(a_id, Story::kFiles[a_file]);  // most of them are not loaded yet
+			};
+			for (const auto& entry : Story::kListed) {
+				if (const auto id = find(entry.file, entry.id)) {
+					listed[id] = entry.stage;
+				}
+			}
+			for (const auto& entry : Story::kTied) {
+				if (const auto id = find(entry.file, entry.id)) {
+					tied[id] = { entry.which, entry.whenOff };
+				}
+			}
+			for (std::size_t i = 0; i < switches.size(); ++i) {
+				switches[i].id = find(Story::kSwitches[i].file, Story::kSwitches[i].id);
+			}
+			SKSE::log::info("Old bodies: {} of {} on the list, {} of {} tied to {} events", listed.size(), std::size(Story::kListed), tied.size(), std::size(Story::kTied), switches.size());
+		}
+
+		// Has the game flipped one of them? Works from anywhere, they are always loaded
+		void Look()
+		{
+			for (auto& one : switches) {
+				const auto ref = one.id ? RE::TESForm::LookupByID<RE::TESObjectREFR>(one.id) : nullptr;
+				if (!ref) {
+					continue;
+				}
+				const std::int8_t on = ref->IsDisabled() ? 0 : 1;
+				if (one.on != on) {
+					one.day = one.on < 0 ? -1.0f : Now();  // the first time it may have been so for long
+					if (one.on >= 0) {
+						SKSE::log::info("Event [{:08X}] is now {}, on day {:.2f}", one.id, on ? "on" : "off", one.day);
+					}
+					one.on = on;
+				}
+			}
+		}
+
+		// The day it appeared, or -1 if that is not known
+		float DayOf(RE::FormID a_body) const
+		{
+			const auto it = tied.find(a_body);
+			if (it == tied.end()) {
+				return -1.0f;
+			}
+			const auto& one = switches[it->second.which];
+			return one.on == (it->second.whenOff ? 0 : 1) ? one.day : -1.0f;
+		}
+
+		bool IsTied(RE::FormID a_body) const
+		{
+			return tied.contains(a_body);
+		}
+
+		Story::Stage Listed(RE::FormID a_body) const
+		{
+			const auto it = listed.find(a_body);
+			return it == listed.end() ? Story::Stage::kNone : it->second;
+		}
+
+		void Forget()
+		{
+			for (auto& one : switches) {
+				one.on = -1;
+				one.day = -1.0f;
+			}
+		}
+
+		void Save(SKSE::SerializationInterface* a_save) const
+		{
+			a_save->WriteRecordData(static_cast<std::uint32_t>(switches.size()));
+			for (const auto& one : switches) {
+				a_save->WriteRecordData(one.id);
+				a_save->WriteRecordData(one.on);
+				a_save->WriteRecordData(one.day);
+			}
+		}
+
+		void Read(SKSE::SerializationInterface* a_save)
+		{
+			std::uint32_t count = 0;
+			a_save->ReadRecordData(count);
+			for (std::uint32_t i = 0; i < count; ++i) {
+				RE::FormID  id = 0;
+				std::int8_t on = -1;
+				float       day = -1.0f;
+				if (!a_save->ReadRecordData(id) || !a_save->ReadRecordData(on) || !a_save->ReadRecordData(day)) {
+					return;
+				}
+				if (!id || !a_save->ResolveFormID(id, id)) {
+					continue;
+				}
+				if (const auto it = std::ranges::find(switches, id, &State::id); it != switches.end()) {
+					it->on = on;
+					it->day = day;
+				}
+			}
+		}
+
+	private:
+		struct State
+		{
+			RE::FormID  id = 0;
+			std::int8_t on = -1;  // -1 = not looked at yet
+			float       day = -1.0f;
+		};
+		struct Tie
+		{
+			std::uint8_t which = 0;
+			bool         whenOff = false;
+		};
+		std::unordered_map<RE::FormID, Story::Stage>        listed;
+		std::unordered_map<RE::FormID, Tie>                 tied;
+		std::array<State, std::size(Story::kSwitches)>      switches;
+	} oldBodies;
 
 	class UndeadFX
 	{
@@ -5931,6 +6115,10 @@ namespace
 				if (it == bodies.end()) {
 					return true;
 				}
+				if (it->second.loaded && PlacedDead(a_id)) {
+					SKSE::log::info("[{:08X}] needs no keeping: placed dead, the game leaves it alone", a_id);
+					return true;
+				}
 				if (!Done(it->second)) {
 					return false;
 				}
@@ -5940,7 +6128,7 @@ namespace
 			});
 			std::vector<std::pair<float, RE::FormID>> fresh;
 			for (const auto& [id, body] : bodies) {
-				if (body.loaded && body.person && !body.walks && !body.letGo && !Done(body) && std::ranges::find(list, id) == list.end()) {
+				if (body.loaded && body.person && !body.walks && !body.letGo && !Done(body) && std::ranges::find(list, id) == list.end() && !PlacedDead(id)) {
 					fresh.emplace_back(body.clock, id);
 				}
 			}
@@ -5949,13 +6137,35 @@ namespace
 				list.push_back(id);
 				SKSE::log::info("[{:08X}] kept, {} in all", id, list.size());
 			}
-			while (list.size() > static_cast<std::size_t>(settings.keepMost)) {
-				if (const auto it = bodies.find(list.front()); it != bodies.end()) {
-					it->second.letGo = true;
+			// Too many: first those that are most likely gone already, then skeletons, then whoever is on the list for longest
+			const auto drop = [&](bool a_around, const char* a_why) {
+				auto best = list.end();
+				int  most = -1;
+				for (auto it = list.begin(); it != list.end(); ++it) {
+					const auto known = bodies.find(*it);
+					if (known == bodies.end() || (a_around && !known->second.loaded)) {
+						continue;
+					}
+					const auto& body = known->second;
+					const int   rank = !body.loaded && Now() - body.updated > kGone ? 2 : body.clock >= settings.skeleton ? 1 : 0;
+					if (rank > most) {
+						most = rank;
+						best = it;
+					}
 				}
-				SKSE::log::info("[{:08X}] let go: too many", list.front());
-				list.erase(list.begin());
-			}
+				if (best == list.end()) {
+					return false;
+				}
+				bodies.find(*best)->second.letGo = true;
+				SKSE::log::info("[{:08X}] let go: {}{}", *best, a_why, most == 2 ? ", and nobody has been there for a month" : most == 1 ? ", and a skeleton" : "");
+				list.erase(best);
+				return true;
+			};
+			while (list.size() > static_cast<std::size_t>(settings.keepMost) && drop(false, "too many")) {}
+			const auto around = [&] {
+				return std::ranges::count_if(list, [](RE::FormID a_id) { const auto it = bodies.find(a_id); return it != bodies.end() && it->second.loaded; });
+			};
+			for (auto count = around(); count > static_cast<std::ptrdiff_t>(settings.keepAround) && drop(true, "too many around you"); --count) {}
 		}
 
 		void Save(SKSE::SerializationInterface* a_save) const
@@ -6006,6 +6216,15 @@ namespace
 		}
 
 	private:
+		// The longest the game takes to start an area over, in days
+		static constexpr float kGone = 30.0f;
+
+		static bool PlacedDead(RE::FormID a_id)
+		{
+			const auto actor = RE::TESForm::LookupByID<RE::Actor>(a_id);
+			return actor && actor->formFlags & RE::Actor::RecordFlags::kStartsDead;
+		}
+
 		// A skeleton for a tenth of the time it took to become one. Also counted while nobody is there
 		static bool Done(const Body& a_body)
 		{
@@ -6117,13 +6336,82 @@ namespace
 		}
 	}
 
+	// Where nameless bodies lie by a burning campfire. Whoever lit it, the others with them have not been dead for long either
+	std::vector<RE::NiPoint3> camped;
+
+	void FindCamped(const std::vector<RE::NiPointer<RE::Actor>>& a_actors)
+	{
+		camped.clear();
+		for (const auto& actor : a_actors) {
+			const auto id = actor->GetFormID();
+			if (actor->formFlags & RE::Actor::RecordFlags::kStartsDead && !actor->IsDisabled() && oldBodies.Listed(id) == Story::Stage::kNone && !oldBodies.IsTied(id) && people.Is(actor.get()) &&
+				surroundings.ByCampfire(actor->GetPosition())) {
+				camped.push_back(actor->GetPosition());
+			}
+		}
+	}
+
+	// Someone placed dead by the game's makers begins at the stage that fits their story, or the place they lie in
+	void Begin(RE::Actor* a_actor, Body& a_body)
+	{
+		const auto id = a_actor->GetFormID();
+		if (const float day = oldBodies.DayOf(id); day >= 0.0f) {
+			a_body.updated = (std::min)(day, Now());
+			SKSE::log::info("[{:08X}] old body: came with an event, {:.1f} hours ago", id, (Now() - a_body.updated) * 24.0f);
+			return;
+		}
+		auto        stage = oldBodies.Listed(id);
+		const char* why = "on the list";
+		const auto  cell = a_actor->GetParentCell();
+		const auto  seed = id & 0xFFFFFF;
+		const float roll = Story::Roll(seed);
+		float       hour = Story::Roll(seed ^ 0x5A5A5A);
+		if (stage == Story::Stage::kNone) {
+			if (!cell || !surroundings.OfTheGame(a_actor)) {
+				a_body.updated = (std::min)(a_body.updated, Now() - 1.0f);  // of another mod: dead for a day
+				return;
+			}
+			// Those in the same dungeon, or close together outside, died around the same time
+			const auto    spot = a_actor->GetPosition();
+			const bool    inside = cell->IsInteriorCell();
+			std::uint32_t group = 0;
+			if (inside) {
+				const auto location = cell->GetLocation();
+				group = (location ? location->GetFormID() : cell->GetFormID()) & 0xFFFFFF;
+			} else {
+				const auto x = static_cast<std::int32_t>(std::floor(spot.x / 8192.0f));
+				const auto y = static_cast<std::int32_t>(std::floor(spot.y / 8192.0f));
+				group = static_cast<std::uint32_t>(x) * 73856093u ^ static_cast<std::uint32_t>(y) * 19349663u;
+			}
+			const float share = std::clamp(Story::Roll(group) + (roll - 0.5f) * 0.15f, 0.0f, 0.999f);
+			hour = std::clamp(Story::Roll(group ^ 0x5A5A5A) + (hour - 0.5f) * 0.3f, 0.0f, 1.0f);
+			const bool recent = std::ranges::any_of(camped, [&](const auto& a_other) { return inside || a_other.GetDistance(spot) < 4096.0f; });
+			const auto kind = recent ? Story::Kind::kLived : surroundings.KindOf(cell);  // either way, stiff or swollen
+			stage = Story::ByPlace(kind, share);
+			why = recent ? "by a burning campfire, or with someone who is" : Story::kKinds[static_cast<int>(kind)];
+		}
+		a_body.updated = Now();
+		// What lies in the cold froze before it could rot. Not what has dried out long ago
+		const bool cold = surroundings.At(a_actor).lasting > 0.0f && stage >= Story::Stage::kStiff && stage <= Story::Stage::kRotting;
+		if (cold || stage == Story::Stage::kFrozen) {
+			a_body.clock = settings.rigorStart;
+			a_body.frost = settings.frozen + 1.0f;
+		} else {
+			const Story::Times times{ settings.rigorFull, settings.rigorEnd, settings.bloatStart, settings.bloatFull, settings.rotStart, settings.rotFull, settings.draugr, settings.skeleton };
+			a_body.clock = (std::min)(Story::HourOf(stage, times, hour), LastHour(true));
+		}
+		SKSE::log::info("[{:08X}] old body: {}{}, {}, clock {:.1f}", id, Story::kNames[static_cast<int>(stage)], cold ? ", but frozen by the cold" : "", why, a_body.clock);
+	}
+
 	// Bodies the mod doesn't know yet, and known ones that live again
 	void Look()
 	{
 		std::vector<RE::NiPointer<RE::Actor>> actors;
 		std::vector<RE::NiPointer<RE::TESObjectREFR>> found;
+		oldBodies.Look();
 		surroundings.Look(actors, found);
 		limbs.Look(found);
+		FindCamped(actors);
 		std::unordered_map<RE::FormID, float> died;
 		{
 			const std::scoped_lock guard{ deathLock };
@@ -6193,6 +6481,8 @@ namespace
 			const bool placed = actor->formFlags & RE::Actor::RecordFlags::kStartsDead;
 			if (placed && surroundings.JustKilled(actor.get())) {
 				body.updated = Now();  // only from when you first see it
+			} else if (placed && settings.old && people.Is(actor.get())) {
+				Begin(actor.get(), body);
 			} else if (placed) {
 				body.updated = (std::min)(body.updated, Now() - 1.0f);
 			}
@@ -6208,6 +6498,7 @@ namespace
 		bodies.clear();
 		deaths.clear();
 		deathCycle.Forget();
+		oldBodies.Forget();
 		frost.Forget();
 		people.Forget();
 		stains.Forget();
@@ -6379,6 +6670,42 @@ namespace
 		SKSE::log::info("[{:08X}] next stage key: {}", actor->GetFormID(), text);
 	}
 
+	// For testing how much many bodies cost: everyone around goes to the same stage, the next one of whoever is the furthest
+	void NextStageAll()
+	{
+		const std::scoped_lock guard{ lock };
+		const Body*            first = nullptr;
+		for (const auto& [id, body] : bodies) {
+			if (body.loaded && body.person && !body.walks && (!first || body.clock > first->clock)) {
+				first = &body;
+			}
+		}
+		if (!first) {
+			RE::DebugNotification("Rigor Mortis: no bodies around");
+			return;
+		}
+		const float next = NextHour(*first);
+		int         count = 0;
+		const char* name = "";
+		for (auto& [id, body] : bodies) {
+			const auto actor = RE::TESForm::LookupByID<RE::Actor>(id);
+			if (!body.loaded || !body.person || body.walks || !actor || !actor->Is3DLoaded()) {
+				continue;
+			}
+			body.leaked = next == 0.0f ? 0.0f : body.leaked;
+			body.clock = next;
+			body.frost = 0.0f;
+			body.updated = Now();
+			body.loaded = false;
+			Tick(actor, body);
+			name = StageName(body);
+			++count;
+		}
+		const auto text = fmt::format("{} bodies: {}, {:.0f} hours", count, name, next);
+		RE::DebugNotification(text.c_str());
+		SKSE::log::info("all next stage key: {}", text);
+	}
+
 	// For testing, and for pictures: the wounds of the body in the crosshair, or of the closest thrall, open in other places
 	void NextPattern()
 	{
@@ -6407,11 +6734,71 @@ namespace
 		SKSE::log::info("[{:08X}] next pattern key: {}", id, text);
 	}
 
+	// What the mod costs, for the full log only: all of its work on the game's main thread, and how many frames there are
+	struct Cost
+	{
+		using Clock = std::chrono::steady_clock;
+
+		struct Timer
+		{
+			~Timer() { cost += std::chrono::duration<double, std::milli>(Clock::now() - start).count(); }
+			Clock::time_point start = Clock::now();
+		};
+
+		// Once a frame
+		static void Count()
+		{
+			if (!settings.details) {
+				return;
+			}
+			const auto  now = Clock::now();
+			const double gap = std::chrono::duration<double, std::milli>(now - last).count();
+			last = now;
+			if (gap > 500.0) {  // a menu or a loading screen: start over
+				begin = now;
+				total = worst = worstGap = cost = 0.0;
+				frames = 0;
+				return;
+			}
+			total += cost;
+			worst = (std::max)(worst, cost);
+			worstGap = (std::max)(worstGap, gap);
+			cost = 0.0;
+			++frames;
+			const double seconds = std::chrono::duration<double>(now - begin).count();
+			if (seconds < 10.0) {
+				return;
+			}
+			std::array<int, 6> kinds{};  // fresh or stiff, swollen, rotting, dried out, skeleton, frozen
+			int                all = 0;
+			for (const auto& [id, body] : bodies) {
+				if (body.loaded) {
+					++all;
+					++kinds[body.frost >= settings.lightFrost ? 5 : !body.person || body.clock < settings.bloatStart ? 0 : body.clock < settings.rotStart ? 1 : body.clock < settings.draugr ? 2 : body.clock < settings.skeleton ? 3 : 4];
+				}
+			}
+			SKSE::log::info("COST: {} bodies ({} fresh, {} swollen, {} rotting, {} dried, {} skeletons, {} frosty) | {:.1f} FPS, frame {:.2f} ms, slowest {:.1f} | this mod {:.3f} ms per frame, slowest {:.2f}",
+				all, kinds[0], kinds[1], kinds[2], kinds[3], kinds[4], kinds[5], frames / seconds, seconds * 1000.0 / frames, worstGap, total / frames, worst);
+			begin = now;
+			total = worst = worstGap = 0.0;
+			frames = 0;
+		}
+
+		static inline Clock::time_point begin = Clock::now();
+		static inline Clock::time_point last = Clock::now();
+		static inline double            cost = 0.0;  // in this frame so far
+		static inline double            total = 0.0;
+		static inline double            worst = 0.0;
+		static inline double            worstGap = 0.0;
+		static inline int               frames = 0;
+	};
+
 	// Right after the game has put new models in place, and before they are drawn for the first time. In the player's update it
 	// would be one frame late, and a skeleton had gaps at its knees in that one
 	void FitNew()
 	{
 		const std::scoped_lock guard{ lock };
+		const Cost::Timer      timer;
 		for (auto& [id, body] : bodies) {
 			if (!body.loaded || body.shape <= People::kOwn) {
 				continue;
@@ -6430,6 +6817,7 @@ namespace
 	void CoverNew()
 	{
 		const std::scoped_lock guard{ lock };
+		const Cost::Timer      timer;
 		people.Cover();
 	}
 
@@ -6461,6 +6849,8 @@ namespace
 		{
 			func(a_this, a_delta);
 			const std::scoped_lock guard{ lock };
+			Cost::Count();
+			const Cost::Timer timer;
 			bloodless.Update(a_delta);
 			orders.Update(a_delta);
 			static float painting = 0.0f;  // slowest in the last minute
@@ -6621,6 +7011,9 @@ namespace
 				if (button && button->GetDevice() == RE::INPUT_DEVICE::kKeyboard && settings.patternKey && button->GetIDCode() == settings.patternKey && button->IsDown()) {
 					SKSE::GetTaskInterface()->AddTask(NextPattern);
 				}
+				if (button && button->GetDevice() == RE::INPUT_DEVICE::kKeyboard && settings.allKey && button->GetIDCode() == settings.allKey && button->IsDown()) {
+					SKSE::GetTaskInterface()->AddTask(NextStageAll);
+				}
 			}
 			return RE::BSEventNotifyControl::kContinue;
 		}
@@ -6633,6 +7026,8 @@ namespace
 	constexpr std::uint32_t kLimbsVersion = 1;
 	constexpr std::uint32_t kKeep = 'KEEP';
 	constexpr std::uint32_t kKeepVersion = 1;
+	constexpr std::uint32_t kEvents = 'EVNT';
+	constexpr std::uint32_t kEventsVersion = 1;
 	constexpr std::uint32_t kVersion = 2;  // 2: the stain
 	// Days. The game has long cleared away a body it made up itself by then. Others can lie there for good, and would start over
 	constexpr float kForget = 30.0f;
@@ -6673,6 +7068,9 @@ namespace
 		}
 		if (a_save->OpenRecord(kKeep, kKeepVersion)) {
 			keeper.Save(a_save);
+		}
+		if (a_save->OpenRecord(kEvents, kEventsVersion)) {
+			oldBodies.Save(a_save);
 		}
 		SKSE::log::info("Game saved: {} bodies", bodies.size());
 	}
@@ -6739,6 +7137,10 @@ namespace
 				keeper.Read(a_save);
 				continue;
 			}
+			if (type == kEvents && version == kEventsVersion) {
+				oldBodies.Read(a_save);
+				continue;
+			}
 			if (type != kRecord || version > kVersion) {
 				continue;
 			}
@@ -6760,7 +7162,7 @@ namespace
 		case SKSE::MessagingInterface::kInputLoaded:
 			{
 				static KeyHandler keys;
-				if (settings.key || settings.nextKey || settings.patternKey) {
+				if (settings.key || settings.nextKey || settings.patternKey || settings.allKey) {
 					RE::BSInputDeviceManager::GetSingleton()->AddEventSink(&keys);
 				}
 			}
@@ -6775,6 +7177,7 @@ namespace
 				people.Load();
 				undeadFX.Load();
 				surroundings.Load();
+				oldBodies.Load();
 				deathCycle.Connect();
 				keeper.Install();
 				static DeathWatcher watcher;
@@ -6813,6 +7216,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 	SKSE::Init(a_skse);
 	settings.key = GetPrivateProfileIntA("Test", "iKey", 0, "Data\\SKSE\\Plugins\\RigorMortis.ini");
 	settings.nextKey = GetPrivateProfileIntA("Test", "iNextStageKey", 0, "Data\\SKSE\\Plugins\\RigorMortis.ini");
+	settings.allKey = GetPrivateProfileIntA("Test", "iAllNextStageKey", 0, "Data\\SKSE\\Plugins\\RigorMortis.ini");
 	settings.patternKey = GetPrivateProfileIntA("Test", "iNextPatternKey", 0, "Data\\SKSE\\Plugins\\RigorMortis.ini");
 	LoadSettings();
 	const auto saves = SKSE::GetSerializationInterface();
