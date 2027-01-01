@@ -38,7 +38,7 @@
 #include "Wounds.h"
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 1, 7, 0, 0 },
+	.Version = REL::Version{ 1, 7, 1, 0 },
 	.Name = "RigorMortis",
 	.Author = "A.V.G.V.S",
 	.RuntimeCompatibility = SKSE::VersionIndependence::AddressLibrary);
@@ -1225,11 +1225,13 @@ namespace
 			return 2.0f / std::clamp(settings.rotTiles, 0.5f, 8.0f);
 		}
 
-		void Set(RE::NiAVObject* a_model, int a_step, bool (*a_isSkin)(RE::BSGeometry*))
+		// Ahead: only make the meshes, as the skin that goes with them is still being painted. Then false while some are not done
+		bool Set(RE::NiAVObject* a_model, int a_step, bool (*a_isSkin)(RE::BSGeometry*), bool a_ahead = false)
 		{
 			if (!a_model) {
-				return;
+				return false;
 			}
+			bool all = true;
 			std::vector<RE::BSGeometry*> skins;  // first all of them, as flesh is added and removed below
 			RE::BSVisit::TraverseScenegraphGeometries(a_model, [&](RE::BSGeometry* a_geometry) {
 				const auto skin = a_geometry->GetGeometryRuntimeData().skinInstance.get();
@@ -1259,6 +1261,15 @@ namespace
 				if (!whole) {
 					continue;
 				}
+				if (a_ahead) {
+					if (a_step && !geometry->AsDynamicTriShape() && (IsSwell(a_step) || (a_isSkin(geometry) && !IsPrivate(geometry)))) {
+						if (!Get(whole, a_step, geometry->name.c_str(), skin)) {
+							const auto it = cuts.find({ whole.get(), a_step });
+							all = all && (it == cuts.end() || it->second.failed);
+						}
+					}
+					continue;
+				}
 				if (a_step == 0 || (!IsSwell(a_step) && !a_isSkin(geometry))) {
 					skin->skinPartition = whole;
 					Fill(geometry, nullptr);
@@ -1285,6 +1296,7 @@ namespace
 					}
 				}
 			}
+			return all;
 		}
 
 		// They crawl: all of those that are the same take their next pose at once
@@ -3384,7 +3396,7 @@ namespace
 						const auto thread = GetCurrentThread();
 						const auto before = GetThreadPriority(thread);
 						SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL);
-						const auto made = Make(Paint::Draw(mesh, a_kind, size, a_pattern), from);
+						const auto made = Make(Paint::Draw(mesh, a_kind, size, a_pattern, false, [] { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); }), from);
 						SetThreadPriority(thread, before);
 						return made;
 					});
@@ -3870,8 +3882,9 @@ namespace
 				const int   hard = level ? HardArmor(RE::TESForm::LookupByID<RE::Actor>(skin.body)) : 0;
 				step = level && !(hard & kHardBody) ? (hard << 4) + Flesh::kSwell + level - 1 : 0;
 			}
+			skin.step = step;
 			if (!rest) {
-				carver.Set(a_ref->Get3D(), step, &IsSkin);
+				carver.Set(a_ref->Get3D(), step, &IsSkin, skin.shown != skin.kind || skin.worn != step);
 			}
 		}
 
@@ -3907,63 +3920,27 @@ namespace
 			carver.Crawl(a_delta);
 			painter.Update();
 			for (auto& [id, skin] : skins) {
-				// Every frame, or the glow shows for a moment
-				const auto ref = skin.ref.get();
-				const auto actor = ref ? ref->As<RE::Actor>() : nullptr;
-				const bool raised = actor && settings.raisedRot && (actor->AsActorState()->GetLifeState() == RE::ACTOR_LIFE_STATE::kReanimate || actor->IsCommandedActor());
-				if (raised != skin.raised) {
-					skin.raised = raised;
-					skin.taken = 0;
-					SKSE::log::info("[{:08X}] skin of {}, life state {}, dead {}", id, raised ? "a raised body" : "a body that is no longer raised", actor ? static_cast<int>(actor->AsActorState()->GetLifeState()) : -1, actor && IsDead(*actor));
-				}
-				const float step = a_delta * 0.3f;
-				skin.now += std::clamp(skin.amount - skin.now, -step, step);
-				if (std::abs(skin.paint->fillColor.alpha - skin.now) > 0.004f || (skin.now == skin.amount && skin.paint->fillColor.alpha != skin.now)) {
-					skin.paint->fillColor.alpha = skin.now;
-					for (auto& part : skin.parts) {
-						part.paint->fillColor.alpha = skin.now;
-						part.changed = true;
-					}
-				}
-				if (skin.dimmer.Follow(skin.body, ref.get(), a_delta)) {
-					skin.paint->baseFillScale = skin.dimmer.set = skin.dimmer.now;
-					for (auto& part : skin.parts) {
-						part.paint->baseFillScale = skin.dimmer.now;
-						part.changed = true;
-					}
-				}
-				for (auto& part : skin.parts) {
-					part.seen = false;
-				}
-				const auto ice = frost.PaintOf(skin.body);
-				const bool frosted = ice.first && ice.second >= skin.now;
-				int        taken = 0;
-				ForEachSkin(skin, [&](RE::BSGeometry* a_geometry, RE::BSShaderProperty* a_shader) {
-					const auto& has = a_shader->effectData;
-					const auto  part = PartOf(skin, a_geometry);
-					const auto& wanted = frosted ? ice.first : part ? part->paint : has;
-					if (part && (!has || has == part->paint || has == ice.first) && (has != wanted || (part->changed && has == part->paint))) {
-						a_shader->SetEffectShaderData(wanted);
-					} else if (part && skin.raised && has != wanted) {
-						a_shader->SetEffectShaderData(wanted);  // the glow stays on what it wears
-						++taken;
-					}
-				});
-				if (taken) {
-					++skin.taken;
-					if (skin.taken == 1 || skin.taken == 60) {
-						SKSE::log::info("[{:08X}] took {} parts of skin back from a spell, {} times", id, taken, skin.taken);
-					}
-					if (skin.taken == 60) {
-						EndGlow(skin.ref);  // it keeps coming back, so it has to go altogether
-					}
-				}
-				for (auto& part : skin.parts) {
-					part.changed = false;
-				}
-				std::erase_if(skin.parts, [](const Part& a_part) { return !a_part.seen; });
+				Step(id, skin, a_delta);
 			}
 		}
+
+		// Right after the game has put new models in place, and before they are drawn: skin from under armor was clean for a frame
+		// Paused: nothing else runs, but armor still comes off in the menu. So what is new also gets finished here
+		void Cover(bool a_paused = false)
+		{
+			if (a_paused) {
+				carver.Update();
+				painter.Update();
+			}
+			for (auto& [id, skin] : skins) {
+				const auto ref = skin.ref.get();
+				if (ref && (ModelOf(*ref) != skin.model || (a_paused && skin.waits))) {
+					Step(id, skin, a_paused ? 1.0f / 60.0f : 0.0f);
+				}
+			}
+		}
+
+		[[nodiscard]] bool Any() const { return !skins.empty(); }
 
 		static void EndGlow(const RE::ObjectRefHandle& a_target)
 		{
@@ -4244,7 +4221,8 @@ namespace
 		{
 			RE::NiSkinPartition*                        mesh = nullptr;
 			RE::BSTSmartPointer<RE::BSEffectShaderData> paint;
-			int                                         kind = -1;  // what it shows
+			int                                         kind = -1;  // what it shows, in its own picture
+			int                                         plain = -1;  // what it shows until its first picture is done
 			bool                                        changed = false;
 			bool                                        seen = false;
 		};
@@ -4255,6 +4233,12 @@ namespace
 			std::vector<Part>                           parts;
 			Dimmer                                      dimmer;
 			Paint::Kind                                 kind = Paint::kPale;
+			int                                         shown = -1;      // the kind that all parts have pictures for
+			float                                       waited = 0.0f;   // seconds, for the pictures of the next kind
+			int                                         step = 0;        // the wounds that go with it
+			int                                         worn = -1;       // those it has
+			bool                                        waits = false;   // until the paint and the wounds are all there
+			std::size_t                                 model = 0;       // what it wears, to see when that changes
 			RE::ObjectRefHandle                         ref;
 			RE::FormID                                  body = 0;  // whose frost it shares
 			bool                                        dry = false;
@@ -4265,7 +4249,149 @@ namespace
 			float                                       now = 0.0f;
 		};
 
-		// Null while its first picture is being drawn. A later one takes over when it is done
+		void Step(RE::FormID id, Skin& skin, float a_delta)
+		{
+			// Every frame, or the glow shows for a moment
+			const auto ref = skin.ref.get();
+			const auto actor = ref ? ref->As<RE::Actor>() : nullptr;
+			const bool raised = actor && settings.raisedRot && (actor->AsActorState()->GetLifeState() == RE::ACTOR_LIFE_STATE::kReanimate || actor->IsCommandedActor());
+			if (raised != skin.raised) {
+				skin.raised = raised;
+				skin.taken = 0;
+				SKSE::log::info("[{:08X}] skin of {}, life state {}, dead {}", id, raised ? "a raised body" : "a body that is no longer raised", actor ? static_cast<int>(actor->AsActorState()->GetLifeState()) : -1, actor && IsDead(*actor));
+			}
+			// The wounds and the paint of all parts change in the same frame, or wounds open in skin that is still clean
+			if (const auto model = ref ? ModelOf(*ref) : 0; model != skin.model) {
+				skin.model = model;
+				skin.worn = -1;  // other armor, or none: what is new needs paint and wounds too
+			}
+			skin.waits = false;
+			if (skin.shown != skin.kind || skin.worn != skin.step) {
+				const bool painted = Painted(skin);
+				const bool carved = skin.rest || (ref && carver.Set(ref->Get3D(), skin.step, &IsSkin, true));
+				skin.waited += a_delta;
+				skin.waits = !(painted && carved) && skin.waited < 10.0f;  // never stuck
+				if (!skin.waits) {
+					SKSE::log::info("[{:08X}] skin and wounds change together: kind {} to {}, step {} to {}, after {:.2f} seconds", id, skin.shown, static_cast<int>(skin.kind), skin.worn, skin.step, skin.waited);
+					if (skin.shown >= 0 && skin.shown != skin.kind) {
+						skin.now = skin.amount;  // thin paint of the next kind would let the clean skin through
+					}
+					skin.shown = skin.kind;
+					skin.worn = skin.step;
+					skin.waited = 0.0f;
+					if (!skin.rest && ref) {
+						carver.Set(ref->Get3D(), skin.step, &IsSkin);
+					}
+				}
+			}
+			const float step = a_delta * 0.3f;
+			skin.now += std::clamp(skin.amount - skin.now, -step, step);
+			if (std::abs(skin.paint->fillColor.alpha - skin.now) > 0.004f || (skin.now == skin.amount && skin.paint->fillColor.alpha != skin.now)) {
+				skin.paint->fillColor.alpha = skin.now;
+				for (auto& part : skin.parts) {
+					if (!Waits(skin, part)) {
+						part.paint->fillColor.alpha = skin.now;
+						part.changed = true;
+					}
+				}
+			}
+			if (skin.dimmer.Follow(skin.body, ref.get(), a_delta)) {
+				skin.paint->baseFillScale = skin.dimmer.set = skin.dimmer.now;
+				for (auto& part : skin.parts) {
+					part.paint->baseFillScale = skin.dimmer.now;
+					part.changed = true;
+				}
+			}
+			for (auto& part : skin.parts) {
+				part.seen = false;
+			}
+			const auto ice = frost.PaintOf(skin.body);
+			const bool frosted = ice.first && ice.second >= skin.now;
+			int        taken = 0;
+			ForEachSkin(skin, [&](RE::BSGeometry* a_geometry, RE::BSShaderProperty* a_shader) {
+				const auto& has = a_shader->effectData;
+				const auto  part = PartOf(skin, a_geometry);
+				const auto& wanted = frosted ? ice.first : part ? part->paint : has;
+				if (part && (!has || has == part->paint || has == ice.first) && (has != wanted || (part->changed && has == part->paint))) {
+					a_shader->SetEffectShaderData(wanted);
+				} else if (part && skin.raised && has != wanted) {
+					a_shader->SetEffectShaderData(wanted);  // the glow stays on what it wears
+					++taken;
+				}
+			});
+			if (taken) {
+				++skin.taken;
+				if (skin.taken == 1 || skin.taken == 60) {
+					SKSE::log::info("[{:08X}] took {} parts of skin back from a spell, {} times", id, taken, skin.taken);
+				}
+				if (skin.taken == 60) {
+					EndGlow(skin.ref);  // it keeps coming back, so it has to go altogether
+				}
+			}
+			for (auto& part : skin.parts) {
+				part.changed = false;
+			}
+			std::erase_if(skin.parts, [](const Part& a_part) { return !a_part.seen; });
+		}
+
+		// It keeps its old look until all parts are ready for the next
+		static bool Waits(const Skin& a_skin, const Part& a_part)
+		{
+			return a_part.kind >= 0 && a_part.kind != a_skin.kind && a_skin.shown != a_skin.kind;
+		}
+
+		// Changes when the game puts on or takes off a model
+		static std::size_t ModelOf(const RE::TESObjectREFR& a_ref)
+		{
+			std::size_t sum = reinterpret_cast<std::size_t>(a_ref.Get3D());
+			if (const auto& biped = a_ref.GetBiped2()) {
+				for (const auto& object : biped->objects) {
+					sum = sum * 1000003 + reinterpret_cast<std::size_t>(object.partClone.get());
+				}
+			}
+			return sum;
+		}
+
+		// Whether all parts have their pictures. It also orders those that are missing
+		static bool Painted(const Skin& a_skin)
+		{
+			const auto ref = a_skin.ref.get();
+			if (!ref || !ref->Get3D()) {
+				return false;
+			}
+			bool all = true;
+			ForEachSkin(a_skin, [&](RE::BSGeometry* a_geometry, RE::BSShaderProperty*) {
+				RE::NiPointer<RE::NiTexture> texture;
+				if (IsSkin(a_geometry) && painter.Get(a_geometry, a_skin.kind, Flesh::PatternOf(a_skin.body), texture) == Painter::State::kWait) {
+					all = false;
+				}
+			});
+			return all;
+		}
+
+		static void Fill(const Skin& a_skin, Part& a_part, const RE::NiPointer<RE::NiTexture>& a_own)
+		{
+			const auto& from = *a_skin.paint;
+			auto&       to = *a_part.paint;
+			const bool  own = a_own != nullptr;
+			to.baseTexture = own ? a_own : from.baseTexture;
+			to.paletteTexture = from.paletteTexture;
+			to.grayscaleToColor = from.grayscaleToColor;
+			to.fillColor = from.fillColor;
+			to.baseFillScale = from.baseFillScale;
+			to.rimColor = from.rimColor;
+			to.baseRimAlpha = from.baseRimAlpha;
+			to.edgeExponent = from.edgeExponent;
+			to.uScale = own ? 1.0f : from.uScale;
+			to.vScale = own ? 1.0f : from.vScale;
+			to.uOffset = own ? 0.0f : from.uOffset;
+			to.vOffset = own ? 0.0f : from.vOffset;
+			to.lighting = from.lighting;
+			a_part.changed = true;
+		}
+
+		// Until its first picture is drawn, a part wears the plain texture of its stage. It used to be bare skin for that long, as when
+		// the armor came off a rotten body
 		static Part* PartOf(Skin& a_skin, RE::BSGeometry* a_geometry)
 		{
 			const auto mesh = Flesh::WholeOf(a_geometry);
@@ -4275,30 +4401,16 @@ namespace
 				it = a_skin.parts.end() - 1;
 			}
 			it->seen = true;
-			if (it->kind != a_skin.kind) {
+			if (it->kind != a_skin.kind && !Waits(a_skin, *it)) {
 				RE::NiPointer<RE::NiTexture> texture;
 				const auto                   state = IsSkin(a_geometry) ? painter.Get(a_geometry, a_skin.kind, Flesh::PatternOf(a_skin.body), texture) : Painter::State::kNever;
-				if (state == Painter::State::kWait) {
-					return it->kind < 0 ? nullptr : &*it;
+				if (state != Painter::State::kWait && !(a_skin.waits && it->kind < 0)) {
+					Fill(a_skin, *it, texture);
+					it->kind = a_skin.kind;
+				} else if (it->kind < 0 && it->plain != a_skin.kind) {
+					Fill(a_skin, *it, nullptr);
+					it->plain = a_skin.kind;
 				}
-				const auto& from = *a_skin.paint;
-				auto&       to = *it->paint;
-				const bool  own = state == Painter::State::kReady;
-				to.baseTexture = own ? texture : from.baseTexture;
-				to.paletteTexture = from.paletteTexture;
-				to.grayscaleToColor = from.grayscaleToColor;
-				to.fillColor = from.fillColor;
-				to.baseFillScale = from.baseFillScale;
-				to.rimColor = from.rimColor;
-				to.baseRimAlpha = from.baseRimAlpha;
-				to.edgeExponent = from.edgeExponent;
-				to.uScale = own ? 1.0f : from.uScale;
-				to.vScale = own ? 1.0f : from.vScale;
-				to.uOffset = own ? 0.0f : from.uOffset;
-				to.vOffset = own ? 0.0f : from.vOffset;
-				to.lighting = from.lighting;
-				it->kind = a_skin.kind;
-				it->changed = true;
 			}
 			return &*it;
 		}
@@ -6315,6 +6427,34 @@ namespace
 		}
 	}
 
+	void CoverNew()
+	{
+		const std::scoped_lock guard{ lock };
+		people.Cover();
+	}
+
+	// Every frame of the menu in which bodies are looted. The game is paused then, and the player's update doesn't run
+	struct LootMenu
+	{
+		static void thunk(RE::ContainerMenu* a_this, float a_interval, std::uint32_t a_time)
+		{
+			func(a_this, a_interval, a_time);
+			if (const auto ui = RE::UI::GetSingleton(); ui && ui->GameIsPaused()) {
+				SKSE::GetTaskInterface()->AddTask([] {
+					const auto menus = RE::UI::GetSingleton();
+					if (!menus || !menus->GameIsPaused() || !menus->IsMenuOpen(RE::ContainerMenu::MENU_NAME)) {
+						return;
+					}
+					FitNew();
+					const std::scoped_lock guard{ lock };
+					frost.Update(0.0f);
+					people.Cover(true);
+				});
+			}
+		}
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+
 	struct PlayerUpdate
 	{
 		static void thunk(RE::PlayerCharacter* a_this, float a_delta)
@@ -6343,6 +6483,9 @@ namespace
 			flies.Update(a_delta);
 			crows.Update(a_delta);
 			painting = (std::max)(painting, std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - paints).count());
+			if (people.Any()) {
+				SKSE::GetTaskInterface()->AddTask(CoverNew);
+			}
 			if (People::dressed > 0) {  // every frame, or the new body is seen before it is fitted
 				--People::dressed;
 				SKSE::GetTaskInterface()->AddTask(FitNew);
@@ -6626,6 +6769,8 @@ namespace
 			{
 				REL::Relocation<std::uintptr_t> table{ RE::VTABLE_PlayerCharacter[0] };
 				PlayerUpdate::func = table.write_vfunc(0xAD, PlayerUpdate::thunk);
+				REL::Relocation<std::uintptr_t> loot{ RE::VTABLE_ContainerMenu[0] };
+				LootMenu::func = loot.write_vfunc(0x5, LootMenu::thunk);
 				frost.Load();
 				people.Load();
 				undeadFX.Load();

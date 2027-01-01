@@ -3,7 +3,10 @@
 // so nothing shows where two pieces of the texture meet. No game types here, so that it can be tested on its own.
 #include "Wounds.h"
 
+#include <atomic>
 #include <string_view>
+#include <thread>
+#include <utility>
 
 namespace Paint
 {
@@ -219,12 +222,38 @@ namespace Paint
 		std::vector<Spot>                      raw;     // only kept for tests
 	};
 
+	// Rows of a picture, several threads at once. Each of the others first calls a_begin
+	template <class F>
+	void Rows(int a_count, void (*a_begin)(), const F& a_row)
+	{
+		std::atomic<int> next = 0;
+		const auto       work = [&] {
+			for (int row; (row = next++) < a_count;) {
+				a_row(row);
+			}
+		};
+		std::vector<std::jthread> others;
+		for (int i = a_count < 64 ? 1 : std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / 2, 1, 6); i > 1; --i) {
+			try {
+				others.emplace_back([&] {
+					if (a_begin) {
+						a_begin();
+					}
+					work();
+				});
+			} catch (...) {
+				break;  // then those there are do it all
+			}
+		}
+		work();
+	}
+
 	// Four by four spots in 16 bytes: grey in the colors, and alpha
-	inline void Pack(const Spot* a_from, int a_side, std::vector<std::uint8_t>& a_out)
+	inline void Pack(const Spot* a_from, int a_side, std::vector<std::uint8_t>& a_out, void (*a_begin)() = nullptr)
 	{
 		const int blocks = (std::max)(1, a_side / 4);
 		a_out.resize(static_cast<std::size_t>(blocks) * blocks * 16);
-		for (int by = 0; by < blocks; ++by) {
+		Rows(blocks, a_begin, [&](int by) {
 			for (int bx = 0; bx < blocks; ++bx) {
 				int grey[16], alpha[16], g0 = 0, g1 = 255, a0 = 0, a1 = 255;
 				for (int i = 0; i < 16; ++i) {
@@ -257,10 +286,11 @@ namespace Paint
 				std::memcpy(out + 10, &c1, 2);
 				std::memcpy(out + 12, &picks, 4);
 			}
-		}
+		});
 	}
 
-	inline Picture Draw(const Mesh& a_mesh, Kind a_kind, float a_size, int a_pattern, bool a_keep = false)
+	// By several threads: taking the armor off a rotten body shows skin that is not painted yet
+	inline Picture Draw(const Mesh& a_mesh, Kind a_kind, float a_size, int a_pattern, bool a_keep = false, void (*a_begin)() = nullptr)
 	{
 		float area = 0;
 		for (std::size_t i = 0; i + 2 < a_mesh.triangles.size(); i += 3) {
@@ -273,6 +303,7 @@ namespace Paint
 		const int side = picture.side = (area > 4000.0f ? 1024 : 512) / (a_kind == kPale ? 2 : 1);
 		std::vector<Spot>         spots(static_cast<std::size_t>(side) * side);
 		std::vector<std::uint8_t> done(spots.size(), std::uint8_t{ 0 });
+		std::vector<Vec>          where(spots.size());
 		float                     grey = 0, alpha = 0;
 		std::size_t               count = 0;
 		for (std::size_t i = 0; i + 2 < a_mesh.triangles.size(); i += 3) {
@@ -300,10 +331,8 @@ namespace Paint
 					if (a < -1e-4f || b < -1e-4f || c < -1e-4f || done[at]) {
 						continue;
 					}
-					spots[at] = At(a_kind, a_mesh.places[v[0]] * a + a_mesh.places[v[1]] * b + a_mesh.places[v[2]] * c, a_size, a_pattern);
+					where[at] = a_mesh.places[v[0]] * a + a_mesh.places[v[1]] * b + a_mesh.places[v[2]] * c;
 					done[at] = 1;
-					grey += spots[at].grey;
-					alpha += spots[at].alpha;
 					++count;
 				}
 			}
@@ -311,19 +340,46 @@ namespace Paint
 		if (!count) {
 			return {};
 		}
+		Rows(side, a_begin, [&](int a_row) {
+			for (auto at = static_cast<std::size_t>(a_row) * side; at < static_cast<std::size_t>(a_row + 1) * side; ++at) {
+				if (done[at]) {
+					spots[at] = At(a_kind, where[at], a_size, a_pattern);
+				}
+			}
+		});
+		for (std::size_t i = 0; i < spots.size(); ++i) {
+			if (done[i]) {
+				grey += spots[i].grey;
+				alpha += spots[i].alpha;
+			}
+		}
 		// Past the edges of each piece the color goes on, or the smaller versions of the picture would bring in what lies between
-		std::vector<std::size_t> edge;
+		static constexpr std::pair<int, int> around[]{ { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 }, { -1, -1 }, { 1, 1 }, { -1, 1 }, { 1, -1 } };
+		std::vector<std::size_t> edge, near_;  // those of the last ring, and those next to it
+		std::vector<std::uint8_t> asked(spots.size(), std::uint8_t{ 0 });
+		const auto ask = [&](std::size_t a_at) {
+			const int px = static_cast<int>(a_at % side), py = static_cast<int>(a_at / side);
+			for (const auto& [dx, dy] : around) {
+				const int  qx = px + dx, qy = py + dy;
+				const auto to = static_cast<std::size_t>(qy) * side + qx;
+				if (qx >= 0 && qy >= 0 && qx < side && qy < side && !done[to] && !std::exchange(asked[to], std::uint8_t{ 1 })) {
+					near_.push_back(to);
+				}
+			}
+		};
+		for (std::size_t i = 0; i < done.size(); ++i) {
+			if (done[i]) {
+				ask(i);
+			}
+		}
 		for (std::uint8_t ring = 2; ring < 14; ++ring) {
 			edge.clear();
-			for (int py = 0; py < side; ++py) {
-				for (int px = 0; px < side; ++px) {
-					const auto at = static_cast<std::size_t>(py) * side + px;
-					if (done[at]) {
-						continue;
-					}
+			{
+				for (const auto at : near_) {
+					const int px = static_cast<int>(at % side), py = static_cast<int>(at / side);
 					Spot sum;
 					int  n = 0;
-					for (const auto& [dx, dy] : { std::pair{ -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 }, { -1, -1 }, { 1, 1 }, { -1, 1 }, { 1, -1 } }) {
+					for (const auto& [dx, dy] : around) {
 						const int qx = px + dx, qy = py + dy;
 						if (qx < 0 || qy < 0 || qx >= side || qy >= side) {
 							continue;
@@ -344,6 +400,10 @@ namespace Paint
 			for (const auto at : edge) {
 				done[at] = ring;
 			}
+			near_.clear();
+			for (const auto at : edge) {
+				ask(at);
+			}
 		}
 		for (std::size_t i = 0; i < spots.size(); ++i) {
 			if (!done[i]) {
@@ -354,7 +414,7 @@ namespace Paint
 			picture.raw = spots;
 		}
 		for (int n = side;; n /= 2) {
-			Pack(spots.data(), n, picture.levels.emplace_back());
+			Pack(spots.data(), n, picture.levels.emplace_back(), a_begin);
 			if (n == 1) {
 				break;
 			}
