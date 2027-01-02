@@ -11,7 +11,7 @@ const P='Actors\\Character\\';const he=Buffer.alloc(12);he.writeFloatLE(1.7,0);h
 // who has started to rot, so that UndeadFX leaves their body to us
 const fact=rec('FACT',0x01000816,0,[['EDID',s0('LVX_RottingFaction')],['DATA',u4(1)],['CRVA',Buffer.concat([Buffer.from([1,1]),Buffer.alloc(18)])],['VENV',Buffer.alloc(12)]]);
 // the buzz of flies: a loop that is heard up to 900 units away, set up as the game's dragonflies are
-const buzz=rec('SNDR',0x01000817,0,[['EDID',s0('LVX_FliesLP')],['CNAM',u4(0x1EEF540A)],['GNAM',u4(0x0F23BB)],['ANAM',s0('Data\\Sound\\FX\\NPC\\LVX_Flies_LP.wav')],['ONAM',u4(0x06CB4F)],['LNAM',Buffer.from([0,8,0,0])],['BNAM',Buffer.from([0,5,0x80,0,0,0])]]);
+const buzz=rec('SNDR',0x01000817,0,[['EDID',s0('LVX_FliesLP')],['CNAM',u4(0x1EEF540A)],['GNAM',u4(0x0F23BB)],['ANAM',s0('Data\\Sound\\FX\\NPC\\LVX_Flies_LP.wav')],['ONAM',u4(0x099391)],['LNAM',Buffer.from([0,8,0,0])],['BNAM',Buffer.from([0,5,0x80,0,0,0])]]);
 // the cawing of crows: one of eight by chance, a bit higher or lower each time, heard up to 6000 units away
 const caw=rec('SNDR',0x01000818,0,[['EDID',s0('LVX_CrowCaw')],['CNAM',u4(0x1EEF540A)],['GNAM',u4(0x0F23BB)],...[1,2,3,4,5,6,7,8].map(i=>['ANAM',s0('Data\\Sound\\FX\\NPC\\LVX_Crow_0'+i+'.wav')]),['ONAM',u4(0x0F1B1A)],['LNAM',Buffer.alloc(4)],['BNAM',Buffer.from([0,6,0x80,2,0,0])]]);
 fs.writeFileSync(OUT,Buffer.concat([rec('TES4',0,0x200,[['HEDR',he],['CNAM',s0('A.V.G.V.S')],['MAST',s0('Skyrim.esm')],['DATA',Buffer.alloc(8)]]),

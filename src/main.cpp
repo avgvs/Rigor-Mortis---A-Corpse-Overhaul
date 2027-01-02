@@ -1,4 +1,4 @@
-// Rigor Mortis - A Corpse Overhaul (first called Stages of Death). 1.8.3: bodies stiffen with time, freeze on snow and thaw somewhere warm.
+// Rigor Mortis - A Corpse Overhaul (first called Stages of Death). 1.8.4: bodies stiffen with time, freeze on snow and thaw somewhere warm.
 // A ragdoll's joints have a friction limit: the torque below which they do not turn. Raising it makes a body stiff in the
 // pose it lies in, and a hard enough pull still bends it. In rigor mortis, a joint bent far enough gets its own friction
 // back and stays loose. The game makes the joints anew each time a body loads, so only the state of each body is saved.
@@ -2614,14 +2614,21 @@ namespace
 					continue;
 				}
 				Buzz(swarm, center, delta);
-				// They are off as soon as someone comes close
-				const bool close = player && player->GetPosition().GetDistance(center) < 110.0f;
-				const bool scared = close && !swarm.close;
+				// They are off as soon as someone comes close, and come back one by one, also when that one stays. Only after
+				// stepping back does it scare them again
+				const auto  from = player ? center - player->GetPosition() : RE::NiPoint3{ 1e6f, 0.0f, 0.0f };
+				const float apart = std::hypot(from.x, from.y);
+				const bool  close = apart < (swarm.close ? 230.0f : 150.0f) && std::fabs(from.z) < (swarm.close ? 200.0f : 130.0f);
+				const bool  scared = close && !swarm.close;
 				swarm.close = close;
+				const float side = apart > 5.0f ? std::atan2(from.y, from.x) : Roll(0.0f, 6.28f);
+				if (scared) {
+					SKSE::log::info("[{:08X}] the flies scatter, {:.0f} units away", id, apart);
+				}
 				for (int i = 0; i < kMost; ++i) {
 					if (swarm.bones[i]) {
 						if (i < swarm.count) {
-							Move(swarm.flies[i], body, center, delta, scared);
+							Move(swarm.flies[i], body, center, delta, scared, side);
 							Place(*swarm.bones[i], swarm.flies[i], swarm.origin);
 						} else {
 							swarm.bones[i]->local.scale = 0.001f;
@@ -2639,7 +2646,7 @@ namespace
 
 	private:
 		static constexpr float kSeen = 1500.0f;  // about 20 meters
-		static constexpr float kHeard = 850.0f;
+		static constexpr float kHeard = 400.0f;  // its output model is silent from there on
 		static constexpr float kLeave = 2.6f;    // seconds
 
 		struct Fly
@@ -2652,6 +2659,7 @@ namespace
 			RE::NiPoint3                spot;   // where, as the bone sees it
 			RE::NiPoint3                out;    // and which way is up there
 			float                       wait = 0.0f;
+			float                       shy = 0.0f;  // seconds until it dares to come back
 			float                       turn = 0.0f;
 			float                       size = 1.0f;
 			bool                        sits = false;
@@ -2697,8 +2705,13 @@ namespace
 		void Buzz(Swarm& a_swarm, const RE::NiPoint3& a_center, float a_delta)
 		{
 			const float away = Far(a_center);
+			// Nothing in the game keeps a sound from going through a floor
+			const auto  player = RE::PlayerCharacter::GetSingleton();
+			const float above = player ? player->GetPositionZ() - a_center.z : 0.0f;
+			const float more = a_swarm.buzzes ? 30.0f : 0.0f;
+			const bool  level = above > -130.0f - more && above < 130.0f + more;
 			if (a_swarm.buzzes) {
-				if (away > kHeard * 1.2f) {
+				if (away > kHeard * 1.2f || !level) {
 					Hush(a_swarm, 500);
 				} else {
 					const auto source = a_center + RE::NiPoint3{ 0.0f, 0.0f, 20.0f };
@@ -2715,7 +2728,7 @@ namespace
 				}
 				return;
 			}
-			if (away > kHeard || settings.flyVolume <= 0.0f || std::ranges::count_if(all, [](const auto& a_entry) { return a_entry.second.buzzes; }) >= 3) {
+			if (away > kHeard || !level || settings.flyVolume <= 0.0f || std::ranges::count_if(all, [](const auto& a_entry) { return a_entry.second.buzzes; }) >= 3) {
 				return;
 			}
 			const auto now = std::chrono::steady_clock::now();
@@ -2815,8 +2828,24 @@ namespace
 			root->Update(update);
 		}
 
-		void Move(Fly& a_fly, RE::NiAVObject* a_body, const RE::NiPoint3& a_center, float a_delta, bool a_scared)
+		// a_side: which way is away from the one who came close
+		void Move(Fly& a_fly, RE::NiAVObject* a_body, const RE::NiPoint3& a_center, float a_delta, bool a_scared, float a_side)
 		{
+			a_fly.shy = a_scared ? Roll(1.0f, 4.0f) : (std::max)(0.0f, a_fly.shy - a_delta);
+			const auto flee = [&] {
+				const float angle = a_side + Roll(-1.9f, 1.9f);
+				const float reach = Roll(60.0f, 120.0f);  // not out of sight
+				a_fly.goal = a_center + RE::NiPoint3{ std::cos(angle) * reach, std::sin(angle) * reach, Roll(35.0f, 95.0f) };
+				a_fly.wait = Roll(0.4f, 1.0f);
+			};
+			if (a_scared) {
+				if (a_fly.sits) {
+					a_fly.way = a_fly.up * 120.0f;
+				}
+				a_fly.sits = false;
+				a_fly.bone = nullptr;
+				flee();
+			}
 			a_fly.wait -= a_delta;
 			a_fly.flap = !a_fly.flap;
 			if (a_fly.sits) {
@@ -2827,7 +2856,7 @@ namespace
 				if (random() % 1000 < 1000 * a_delta) {
 					a_fly.turn += Roll(-0.9f, 0.9f);  // it looks around
 				}
-				if (a_fly.wait > 0.0f && !a_scared && !pulled) {
+				if (a_fly.wait > 0.0f && !pulled) {
 					return;
 				}
 				a_fly.sits = false;
@@ -2850,7 +2879,9 @@ namespace
 				}
 			}
 			if (!a_fly.bone && a_fly.wait <= 0.0f) {
-				if (random() % 7 == 0 && Flesh::SpotIn(a_body, random, a_fly.bone, a_fly.spot, a_fly.out)) {
+				if (a_fly.shy > 0.0f) {
+					flee();
+				} else if (random() % 7 == 0 && Flesh::SpotIn(a_body, random, a_fly.bone, a_fly.spot, a_fly.out)) {
 					a_fly.wait = 3.0f;  // to get there
 				} else {
 					const float angle = Roll(0.0f, 6.28f);
@@ -2861,7 +2892,7 @@ namespace
 			}
 			const auto  way = a_fly.goal - a_fly.at;
 			const float length = way.Length();
-			const float speed = a_fly.bone ? std::clamp(length * 5.0f, 18.0f, 110.0f) : std::clamp(length * 5.0f, 25.0f, 130.0f);
+			const float speed = a_fly.bone ? std::clamp(length * 5.0f, 18.0f, 110.0f) : std::clamp(length * 5.0f, 25.0f, a_fly.shy > 0.0f ? 300.0f : 130.0f);
 			const float turn = 1.0f - std::exp((a_fly.bone && length < 20.0f ? -16.0f : -7.0f) * a_delta);
 			a_fly.way += (Unit(way, { 0.0f, 0.0f, 1.0f }) * speed - a_fly.way) * turn;
 			a_fly.at += a_fly.way * a_delta;
@@ -5909,6 +5940,8 @@ namespace
 		std::uint32_t floor = 0;     // material it lies on, for the log
 		float         fire = 1e6f;  // distance of the nearest one
 		float         flies = 0.0f;  // the chance that they find a body here, 0 to 1
+		bool          wet = false;   // it lies in water, with a part of it above
+		float         deep = -1e9f;  // how far its middle is under water. Below 0 it is above
 	};
 
 	class Surroundings
@@ -6014,6 +6047,7 @@ namespace
 		{
 			fires.clear();
 			campfires.clear();
+			pools.clear();
 			const auto tes = RE::TES::GetSingleton();
 			if (!tes) {
 				return;
@@ -6028,6 +6062,12 @@ namespace
 						fires.push_back(a_ref->GetPosition());
 						if (camping.contains(a_ref->GetBaseObject()->GetFormID())) {
 							campfires.push_back(a_ref->GetPosition());
+						}
+					} else if (const auto base = a_ref->GetBaseObject(); base && base->Is(RE::FormType::Activator) && static_cast<RE::TESObjectACTI*>(base)->waterForm && !a_ref->IsDisabled()) {
+						const auto& bounds = base->boundData;
+						if (bounds.boundMax.z - bounds.boundMin.z < 8 && std::fabs(a_ref->GetAngleX()) < 0.1f && std::fabs(a_ref->GetAngleY()) < 0.1f) {  // flat, and no stream down a slope
+							pools.push_back({ a_ref->GetPosition(), std::cos(a_ref->GetAngleZ()), std::sin(a_ref->GetAngleZ()), (std::max)(0.01f, a_ref->GetScale()),
+								static_cast<float>(bounds.boundMin.x), static_cast<float>(bounds.boundMax.x), static_cast<float>(bounds.boundMin.y), static_cast<float>(bounds.boundMax.y) });
 						}
 					}
 					return RE::BSContainer::ForEachResult::kContinue;
@@ -6052,6 +6092,39 @@ namespace
 			}
 		}
 
+		// Nothing solid up to there: deep water, and not a pool on a floor above. Three lines, as someone may be swimming in one
+		static bool IsOpen(RE::TESObjectCELL* a_cell, const RE::NiPoint3& a_spot, float a_top)
+		{
+			const auto world = a_cell->GetbhkWorld();
+			return world && std::ranges::any_of(std::array{ 0.0f, 70.0f, -70.0f }, [&](float a_side) {
+				float height = 0.0f;
+				return !Below(world, a_spot.x + a_side, a_spot.y, a_top - 5.0f, a_spot.z + 40.0f, height);
+			});
+		}
+
+		// How high the water stands there. Far below everything if there is none.
+		// Inside, only the surfaces that were placed count: the height kept with the cell is often far above dry ground
+		float Water(RE::TESObjectCELL* a_cell, const RE::NiPoint3& a_spot) const
+		{
+			float highest = -1e9f;
+			for (const auto& pool : pools) {
+				const float x = a_spot.x - pool.middle.x;
+				const float y = a_spot.y - pool.middle.y;
+				const float side = (x * pool.cosine - y * pool.sine) / pool.scale;
+				const float ahead = (x * pool.sine + y * pool.cosine) / pool.scale;
+				if (side >= pool.left && side <= pool.right && ahead >= pool.back && ahead <= pool.front && pool.middle.z > highest && (pool.middle.z < a_spot.z + 150.0f || IsOpen(a_cell, a_spot, pool.middle.z))) {
+					highest = pool.middle.z;
+				}
+			}
+			const auto tes = RE::TES::GetSingleton();
+			if (tes && !a_cell->IsInteriorCell()) {
+				if (const float height = tes->GetWaterHeight(a_spot, a_cell); std::isfinite(height) && std::fabs(height) < 1e6f) {
+					highest = (std::max)(highest, height);
+				}
+			}
+			return highest;
+		}
+
 		Place At(RE::Actor* a_actor) const
 		{
 			const auto cell = a_actor->GetParentCell();
@@ -6065,6 +6138,12 @@ namespace
 			place.flies = cell->IsInteriorCell() ? 0.3f : 0.85f;  // they find fewer of the bodies inside
 			if (IsSnow(static_cast<RE::MATERIAL_ID>(place.floor))) {
 				place.flies = 0.0f;
+			}
+			place.deep = Water(cell, center) - center.z;
+			if (place.deep > 5.0f) {
+				place.flies = 0.0f;
+			} else if (place.deep > -12.0f) {
+				place.wet = true;
 			}
 			// From the body's edge, not its middle
 			for (const auto& fire : fires) {
@@ -6224,6 +6303,12 @@ namespace
 		std::vector<RE::BGSKeyword*>         homes;
 		std::vector<RE::BGSKeyword*>         skipped;
 		RE::BGSKeyword*                      dungeon = nullptr;
+		struct Pool
+		{
+			RE::NiPoint3 middle;
+			float        cosine, sine, scale, left, right, back, front;
+		};
+		std::vector<Pool>                    pools;  // surfaces of water
 		std::vector<RE::NiPoint3>            fires;
 		std::vector<RE::NiPoint3>            campfires;  // the ones of those that someone has to keep going, unlike the braziers in a tomb
 		std::unordered_set<RE::FormID>       camping;
@@ -6622,7 +6707,7 @@ namespace
 				const float hour = calendar ? calendar->GetHour() : 12.0f;
 				const bool  out = (cell && cell->IsInteriorCell()) || (hour >= 6.0f && hour < 20.0f && !(sky && sky->IsRaining()));
 				const bool  here = out && a_body.frost < settings.lightFrost && a_body.clock >= settings.bloatStart && a_body.clock < settings.draugr && Flesh::IsFound(a_actor->GetFormID(), place.flies * settings.flies);
-				flies.Show(a_actor, !here ? 0 : a_body.clock < settings.rotStart ? 7 : 14 + static_cast<int>(a_actor->GetFormID() % 7));
+				flies.Show(a_actor, !here ? 0 : place.wet ? 4 : a_body.clock < settings.rotStart ? 7 : 14 + static_cast<int>(a_actor->GetFormID() % 7));
 			}
 			people.Set(a_actor, a_body.clock, first || hours > 0.25f, a_body.beast);
 			if (const auto shape = people.ShapeAt(a_body.clock, a_body.beast); first || shape != a_body.shape) {
@@ -7182,7 +7267,7 @@ namespace
 		const auto  text = fmt::format("{}: {}{}. Clock {:.1f} h, frost {:.1f} h, {}. Nearest fire: {}", actor->GetName(), StageName(body), keeper.Has(actor->GetFormID()) ? ", kept" : "", body.clock, body.frost, place.why,
 			place.fire < 1e5f ? fmt::format("{:.0f}", place.fire) : "none");
 		RE::DebugNotification(text.c_str());
-		SKSE::log::info("[{:08X}] key: {} (floor {}, stiffness {:.2f})", actor->GetFormID(), text, place.floor, body.stiffness);
+		SKSE::log::info("[{:08X}] key: {} (floor {}, stiffness {:.2f}, water {})", actor->GetFormID(), text, place.floor, body.stiffness, place.deep > -1e5f ? fmt::format("{:.0f} over its middle", place.deep) : "none");
 		surroundings.Report(actor);
 	}
 
